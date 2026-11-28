@@ -118,6 +118,15 @@ fn appdata_has_room_for(app_data_dir: &Path, size: Option<u64>) -> bool {
     }
 }
 
+/// Whether anything (file, directory or dangling link) already occupies `path`.
+/// Errors other than "not found" count as taken so we never overwrite blindly.
+async fn path_is_taken(path: &Path) -> bool {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// A download task that manages multiple segment workers
 pub struct DownloadTask {
     pub download: Download,
@@ -428,8 +437,9 @@ impl DownloadTask {
     
     /// Download with a single segment
     async fn download_single_segment(&mut self) -> Result<(), DlmanError> {
-        let mut retries = 0;
+        let mut retry = super::retry::RetryState::default();
         loop {
+            let before = self.download.segments.first().map_or(0, |segment| segment.downloaded);
             let error = match self.download_single_attempt().await {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
@@ -445,12 +455,21 @@ impl DownloadTask {
             self.download.size = saved.size;
             self.reconcile_segments().await?;
             self.publish_range_map().await?;
-            if !error.is_retryable() || retries >= self.max_retries {
-                return Err(error);
-            }
-            retries += 1;
-            let delay =
-                tokio::time::sleep(std::time::Duration::from_secs(self.retry_delay_secs as u64));
+            let after = self.download.segments.first().map_or(0, |segment| segment.downloaded);
+            let wait = match retry.on_failure(
+                &error,
+                after.saturating_sub(before),
+                self.max_retries,
+                self.retry_delay_secs,
+            ) {
+                super::retry::RetryDecision::Retry(wait) => wait,
+                super::retry::RetryDecision::GiveUp => return Err(error),
+            };
+            warn!(
+                "Download {} interrupted ({}); retrying in {:.1}s",
+                self.download.id, error, wait.as_secs_f64()
+            );
+            let delay = tokio::time::sleep(wait);
             tokio::pin!(delay);
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
@@ -845,8 +864,39 @@ impl DownloadTask {
         output.sync_all().await?;
         drop(output);
         self.check_assembly_control()?;
+        let final_path = self.non_clobbering_path(final_path).await?;
         tokio::fs::rename(&staging, &final_path).await?;
         Ok(segment_sizes)
+    }
+
+    /// Publishing renames over the target, which would silently destroy a file
+    /// the user created (or copied in) under the same name while this download
+    /// was running. Pick the next free "name (n).ext" instead and record it.
+    async fn non_clobbering_path(&mut self, final_path: PathBuf) -> Result<PathBuf, DlmanError> {
+        if !path_is_taken(&final_path).await {
+            return Ok(final_path);
+        }
+        let (stem, extension) = crate::filename::split_stem_ext(&self.download.filename);
+        let (stem, extension) = (stem.to_string(), extension.map(str::to_string));
+        for n in 1..10_000u32 {
+            let candidate = match &extension {
+                Some(extension) => format!("{stem} ({n}).{extension}"),
+                None => format!("{stem} ({n})"),
+            };
+            let path = self.download.destination.join(&candidate);
+            if !path_is_taken(&path).await {
+                warn!(
+                    "{:?} already exists; saving download {} as {:?} instead of overwriting it",
+                    final_path, self.download.id, candidate
+                );
+                self.db.update_download_filename(self.download.id, &candidate).await?;
+                self.download.filename = candidate;
+                return Ok(path);
+            }
+        }
+        Err(DlmanError::InvalidOperation(
+            "Could not find a free file name; the downloaded data was preserved.".into(),
+        ))
     }
 
     async fn cleanup_segments(&self) {

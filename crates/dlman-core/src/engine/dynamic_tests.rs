@@ -339,7 +339,10 @@ async fn merge_orders_by_offsets_and_preserves_parts_if_publication_fails() {
         .await
         .unwrap();
     }
+    // Force a failure after the staging file is fully assembled: the row that
+    // must record the alternate name is gone, so publication is refused.
     tokio::fs::create_dir_all(&output).await.unwrap();
+    task.db.delete_download(download.id).await.unwrap();
     assert!(task.merge_segments().await.is_err());
     assert!(!task
         .download
@@ -355,6 +358,39 @@ async fn merge_orders_by_offsets_and_preserves_parts_if_publication_fails() {
     tokio::fs::remove_dir(&output).await.unwrap();
     assert_eq!(task.merge_segments().await.unwrap(), vec![2, 2, 2]);
     assert_eq!(tokio::fs::read(output).await.unwrap(), b"abcdef");
+}
+
+#[tokio::test]
+async fn publication_never_overwrites_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut download = download(root.path(), "https://example.com/file");
+    download.filename = "report.pdf".into();
+    download.size = Some(4);
+    download.segments = vec![Segment::new(0, 0, 1), Segment::new(1, 2, 3)];
+    for segment in &mut download.segments {
+        segment.downloaded = 2;
+        segment.complete = true;
+    }
+    let (mut task, _) = make_task(root.path(), download.clone(), 2).await;
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    for (id, bytes) in [(0, b"ab"), (1, b"cd")] {
+        tokio::fs::write(task.temp_dir.join(format!("{}_segment_{id}.part", download.id)), bytes)
+            .await
+            .unwrap();
+    }
+    tokio::fs::create_dir_all(&download.destination).await.unwrap();
+    // The user's own file, plus an earlier duplicate, already hold the names.
+    tokio::fs::write(download.destination.join("report.pdf"), b"mine").await.unwrap();
+    tokio::fs::write(download.destination.join("report (1).pdf"), b"older").await.unwrap();
+
+    assert_eq!(task.merge_segments().await.unwrap(), vec![2, 2]);
+
+    assert_eq!(tokio::fs::read(download.destination.join("report.pdf")).await.unwrap(), b"mine");
+    assert_eq!(tokio::fs::read(download.destination.join("report (1).pdf")).await.unwrap(), b"older");
+    assert_eq!(tokio::fs::read(download.destination.join("report (2).pdf")).await.unwrap(), b"abcd");
+    assert_eq!(task.download.filename, "report (2).pdf");
+    let saved = task.db.load_download(download.id).await.unwrap().unwrap();
+    assert_eq!(saved.filename, "report (2).pdf");
 }
 
 #[tokio::test]

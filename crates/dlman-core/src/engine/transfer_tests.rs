@@ -28,7 +28,12 @@ enum Mode {
     Continuous,
     InvalidFinalChunk,
     FullPendingEof,
+    Throttled,
+    Unauthorized,
+    FlakyLarge,
 }
+
+const FLAKY_PREFIX: usize = 300 * 1024;
 
 struct Fixture {
     url: String,
@@ -46,7 +51,8 @@ impl Drop for Fixture {
 }
 
 async fn serve(mode: Mode) -> Fixture {
-    let body: Arc<Vec<u8>> = Arc::new((0..65536).map(|n| (n % 251) as u8).collect());
+    let length = if mode == Mode::FlakyLarge { 1024 * 1024 } else { 65536 };
+    let body: Arc<Vec<u8>> = Arc::new((0..length).map(|n| (n % 251) as u8).collect());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let interrupted = Arc::new(Notify::new());
     let sample_started = Arc::new(Notify::new());
@@ -92,6 +98,20 @@ async fn serve(mode: Mode) -> Fixture {
                     }).unwrap_or((0, body.len() - 1));
                     let sample = end - start + 1 <= 4096;
                     let attempt = if sample { attempts.load(Ordering::Acquire) } else { attempts.fetch_add(1, Ordering::AcqRel) };
+                    if (mode == Mode::Throttled && attempt == 0) || mode == Mode::Unauthorized {
+                        let status = if mode == Mode::Throttled {
+                            "429 Too Many Requests
+Retry-After: 0"
+                        } else {
+                            "401 Unauthorized"
+                        };
+                        let _ = socket.write_all(format!("HTTP/1.1 {status}
+Content-Length: 0
+Connection: close
+
+").as_bytes()).await;
+                        return;
+                    }
                     if mode == Mode::StalledHeaders {
                         interrupted.notify_one();
                         std::future::pending::<()>().await;
@@ -141,9 +161,14 @@ async fn serve(mode: Mode) -> Fixture {
                         let _ = socket.write_all(b"invalid\r\n").await;
                         return;
                     }
-                    let should_interrupt = !sample && (attempt == 0 || mode == Mode::AlwaysInterrupted);
+                    let should_interrupt = !sample && match mode {
+                        Mode::AlwaysInterrupted => true,
+                        Mode::FlakyLarge => payload.len() > FLAKY_PREFIX,
+                        _ => attempt == 0,
+                    };
                     if should_interrupt {
-                        let prefix = &payload[..8192.min(payload.len())];
+                        let cut = if mode == Mode::FlakyLarge { FLAKY_PREFIX } else { 8192 };
+                        let prefix = &payload[..cut.min(payload.len())];
                         if unknown {
                             let _ = socket.write_all(format!("{:x}\r\n", prefix.len()).as_bytes()).await;
                         }
@@ -486,4 +511,45 @@ async fn pause_or_cancel_after_full_payload_does_not_accept_unvalidated_eof() {
         assert_eq!(total.load(Ordering::Acquire), 0);
         assert!(!root.path().join("output/payload.bin").exists());
     }
+}
+
+#[tokio::test]
+async fn throttled_response_is_retried_and_completes() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(Mode::Throttled).await;
+    let task = task(root.path(), &fixture, Mode::Throttled).await;
+    timeout(Duration::from_secs(5), task.run()).await.unwrap().unwrap();
+    assert_eq!(fixture.requests.lock().await.len(), 2);
+    assert_eq!(
+        tokio::fs::read(root.path().join("output/payload.bin")).await.unwrap(),
+        *fixture.body
+    );
+}
+
+#[tokio::test]
+async fn authentication_failure_is_reported_without_burning_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(Mode::Unauthorized).await;
+    let mut task = task(root.path(), &fixture, Mode::Unauthorized).await;
+    // A long delay would make the test hang if auth were still retried.
+    task.retry_delay_secs = 30;
+    let error = timeout(Duration::from_secs(5), task.run()).await.unwrap().unwrap_err();
+    assert!(matches!(error, DlmanError::AuthenticationRequired { status: 401, .. }));
+    assert_eq!(fixture.requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn connection_drops_after_real_progress_do_not_exhaust_the_retry_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(Mode::FlakyLarge).await;
+    let mut task = task(root.path(), &fixture, Mode::FlakyLarge).await;
+    // Zero budgeted retries: only progress-based reconnects can finish this.
+    task.max_retries = 0;
+    timeout(Duration::from_secs(10), task.run()).await.unwrap().unwrap();
+    // 1 MiB delivered in 300 KiB pieces: three drops, then a clean finish.
+    assert_eq!(fixture.requests.lock().await.len(), 4);
+    assert_eq!(
+        tokio::fs::read(root.path().join("output/payload.bin")).await.unwrap(),
+        *fixture.body
+    );
 }

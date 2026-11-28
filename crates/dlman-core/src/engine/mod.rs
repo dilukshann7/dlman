@@ -13,6 +13,7 @@ mod segment_worker;
 mod segmentation;
 mod download_task;
 mod manager;
+mod retry;
 pub mod refresh;
 mod service_refresh;
 pub use service_refresh::ReleasedRefreshCapture;

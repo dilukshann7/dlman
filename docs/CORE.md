@@ -18,6 +18,21 @@ The `dlman-core` crate is the heart of DLMan. It handles all download operations
 - Handles partial segment completion
 - Crash-safe: can resume after unexpected shutdown
 
+### Retries and Data Safety
+- **Progress-aware retries** (`engine/retry.rs`): `max_retries` / `retry_delay_seconds`
+  budget only *unproductive* failures (refused connections, 5xx, stalls). An attempt
+  that added at least 256 KiB before breaking reconnects after ~1 s and starts a fresh
+  budget, so long downloads survive repeated connection resets.
+- Retries add up to 10% jitter so parallel segments don't reconnect in lockstep.
+- HTTP 429/503 become `Throttled` errors and honor `Retry-After` (capped at 10 min);
+  408 and 425 are retried too. 401/403 fail at once so the credential prompt appears
+  immediately; the job resumes from saved progress once credentials are supplied.
+- Completed files never overwrite an existing file: if the name is taken when the
+  download finishes, it is saved as `name (n).ext` and the new name is recorded.
+- SQLite runs in WAL mode with `synchronous=FULL` and a 15 s busy timeout. Queries use
+  explicit column lists, never `SELECT *`, which avoids SQLx statement-cache panics
+  after a migration adds columns.
+
 ### Queue Management
 - Priority-based scheduling
 - Time-based scheduling (start/stop times, weekdays)

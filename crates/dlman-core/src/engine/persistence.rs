@@ -9,6 +9,16 @@ use sqlx::{sqlite::{SqliteConnectOptions, SqlitePool}, Row, SqlitePool as Pool};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+// Explicit column lists. `SELECT *` lets a cached prepared statement disagree
+// with the live schema after a migration adds a column (SQLx 0.7 then panics
+// with "the len is N but the index is N"), which can take the whole app down.
+const DOWNLOAD_COLUMNS: &str = "id, url, final_url, filename, destination, size, downloaded,     status, queue_id, category_id, color, error, speed_limit, created_at, completed_at,     retry_count, etag, last_modified, supports_range, cookies, youtube, source_page_url,     segment_cache_dir, web_media";
+const SEGMENT_COLUMNS: &str =
+    "download_id, segment_index, start_byte, end_byte, downloaded_bytes, complete";
+const SETTINGS_COLUMNS: &str = "default_download_path, max_concurrent_downloads,     default_segments, global_speed_limit, theme, dev_mode, minimize_to_tray, start_on_boot,     browser_integration_port, remember_last_path, max_retries, retry_delay_seconds,     proxy_settings, language, font, temp_storage";
+const CREDENTIAL_COLUMNS: &str =
+    "id, domain, protocol, username, password, enabled, created_at, last_used_at, notes";
+
 /// Database connection pool for download persistence
 #[derive(Clone, Debug)]
 pub struct DownloadDatabase {
@@ -26,9 +36,17 @@ impl DownloadDatabase {
         }
         
         // Create connection options with create_if_missing
+        // WAL keeps the database consistent if the process dies mid-write and
+        // lets the UI read while segment workers checkpoint. FULL sync makes a
+        // committed checkpoint survive power loss, matching the fsync the
+        // workers already perform on the part files before saving progress.
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(15));
         
         let pool = SqlitePool::connect_with(options).await?;
         
@@ -341,6 +359,14 @@ impl DownloadDatabase {
         Ok(())
     }
 
+    /// Record the name a completed file was actually published under.
+    pub(crate) async fn update_download_filename(&self, id: Uuid, filename: &str) -> Result<(), DlmanError> {
+        let changed = sqlx::query("UPDATE downloads SET filename = ? WHERE id = ?")
+            .bind(filename).bind(id.to_string()).execute(&self.pool).await?;
+        if changed.rows_affected() != 1 { return Err(DlmanError::NotFound(id)); }
+        Ok(())
+    }
+
     /// Edit user metadata without ever rewriting the live segment table.
     pub async fn update_download_location_and_category(
         &self, id: Uuid, destination: &Path, category_id: Option<Uuid>,
@@ -377,7 +403,7 @@ impl DownloadDatabase {
     /// Load a download by ID
     pub async fn load_download(&self, id: Uuid) -> Result<Option<Download>, DlmanError> {
         let row = sqlx::query(
-            "SELECT * FROM downloads WHERE id = ?"
+            &format!("SELECT {DOWNLOAD_COLUMNS} FROM downloads WHERE id = ?")
         )
         .bind(id.to_string())
         .fetch_optional(&self.pool)
@@ -396,12 +422,12 @@ impl DownloadDatabase {
     /// Load all downloads (optimized with single segments query)
     pub async fn load_all_downloads(&self) -> Result<Vec<Download>, DlmanError> {
         // Load all downloads
-        let download_rows = sqlx::query("SELECT * FROM downloads ORDER BY created_at DESC")
+        let download_rows = sqlx::query(&format!("SELECT {DOWNLOAD_COLUMNS} FROM downloads ORDER BY created_at DESC"))
             .fetch_all(&self.pool)
             .await?;
         
         // Load all segments in one query
-        let segment_rows = sqlx::query("SELECT * FROM segments ORDER BY download_id, segment_index")
+        let segment_rows = sqlx::query(&format!("SELECT {SEGMENT_COLUMNS} FROM segments ORDER BY download_id, segment_index"))
             .fetch_all(&self.pool)
             .await?;
         
@@ -433,7 +459,7 @@ impl DownloadDatabase {
     /// Load segments for a download
     async fn load_segments(&self, download_id: Uuid) -> Result<Vec<Segment>, DlmanError> {
         let rows = sqlx::query(
-            "SELECT * FROM segments WHERE download_id = ? ORDER BY segment_index"
+            &format!("SELECT {SEGMENT_COLUMNS} FROM segments WHERE download_id = ? ORDER BY segment_index")
         )
         .bind(download_id.to_string())
         .fetch_all(&self.pool)
@@ -628,7 +654,7 @@ impl DownloadDatabase {
     pub async fn get_downloads_by_queue(&self, queue_id: Uuid) -> Result<Vec<Download>, DlmanError> {
         // Load downloads for this queue
         let download_rows = sqlx::query(
-            "SELECT * FROM downloads WHERE queue_id = ? ORDER BY created_at DESC"
+            &format!("SELECT {DOWNLOAD_COLUMNS} FROM downloads WHERE queue_id = ? ORDER BY created_at DESC")
         )
         .bind(queue_id.to_string())
         .fetch_all(&self.pool)
@@ -648,7 +674,7 @@ impl DownloadDatabase {
         // Build placeholders for IN clause
         let placeholders = download_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let query = format!(
-            "SELECT * FROM segments WHERE download_id IN ({}) ORDER BY download_id, segment_index",
+            "SELECT {SEGMENT_COLUMNS} FROM segments WHERE download_id IN ({}) ORDER BY download_id, segment_index",
             placeholders
         );
         
@@ -689,7 +715,7 @@ impl DownloadDatabase {
     
     /// Load settings from database (returns default if not exists)
     pub async fn load_settings(&self) -> Result<Settings, DlmanError> {
-        let row = sqlx::query("SELECT * FROM settings WHERE id = 1")
+        let row = sqlx::query(&format!("SELECT {SETTINGS_COLUMNS} FROM settings WHERE id = 1"))
             .fetch_optional(&self.pool)
             .await?;
         
@@ -841,7 +867,7 @@ impl DownloadDatabase {
     
     /// Load all site credentials
     pub async fn load_all_credentials(&self) -> Result<Vec<SiteCredential>, DlmanError> {
-        let rows = sqlx::query("SELECT * FROM site_credentials ORDER BY domain ASC")
+        let rows = sqlx::query(&format!("SELECT {CREDENTIAL_COLUMNS} FROM site_credentials ORDER BY domain ASC"))
             .fetch_all(&self.pool)
             .await?;
         
@@ -855,7 +881,7 @@ impl DownloadDatabase {
     
     /// Load a site credential by ID
     pub async fn load_credential(&self, id: Uuid) -> Result<Option<SiteCredential>, DlmanError> {
-        let row = sqlx::query("SELECT * FROM site_credentials WHERE id = ?")
+        let row = sqlx::query(&format!("SELECT {CREDENTIAL_COLUMNS} FROM site_credentials WHERE id = ?"))
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;

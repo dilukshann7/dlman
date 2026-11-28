@@ -426,6 +426,12 @@ impl SegmentWorker {
                     status: status.as_u16(),
                 });
             }
+            if matches!(status.as_u16(), 429 | 503) {
+                return Err(DlmanError::Throttled {
+                    status: status.as_u16(),
+                    retry_after: super::retry::retry_after_header(&response),
+                });
+            }
             if !status.is_success() && status.as_u16() != 206 {
                 return Err(DlmanError::ServerError {
                     status: status.as_u16(),

@@ -113,7 +113,9 @@ impl DownloadTask {
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         let mut active = HashMap::<u32, ActiveWorker>::new();
-        let mut retries = HashMap::<u32, u32>::new();
+        let mut retries = HashMap::<u32, super::super::retry::RetryState>::new();
+        // Bytes each range had when its current attempt started.
+        let mut attempt_start = HashMap::<u32, u64>::new();
         let mut retry_at = HashMap::<u32, Instant>::new();
         let mut split_disabled = HashSet::<u32>::new();
         let mut next_index = self
@@ -163,6 +165,7 @@ impl DownloadTask {
                         break;
                     };
                     retry_at.remove(&segment.index);
+                    attempt_start.insert(segment.index, segment.downloaded);
                     self.spawn_range(segment, &stop, &mut active, &mut tasks);
                 }
                 if rebalance && pending.is_none() && active.len() < limit {
@@ -239,12 +242,31 @@ impl DownloadTask {
                                 Err(DlmanError::Paused) => failure = Some(DlmanError::Paused),
                                 Err(DlmanError::Cancelled) => failure = Some(DlmanError::Cancelled),
                                 Err(error) => {
-                                    let attempts = retries.entry(index).or_default();
-                                    *attempts += 1;
-                                    if error.is_retryable() && *attempts <= self.max_retries {
-                                        retry_at.insert(index, Instant::now() + Duration::from_secs(self.retry_delay_secs as u64));
-                                    } else {
-                                        failure = Some(error);
+                                    let now = self
+                                        .download
+                                        .segments
+                                        .iter()
+                                        .find(|s| s.index == index)
+                                        .map_or(0, |s| s.downloaded);
+                                    let progress = now.saturating_sub(
+                                        attempt_start.get(&index).copied().unwrap_or(now),
+                                    );
+                                    match retries.entry(index).or_default().on_failure(
+                                        &error,
+                                        progress,
+                                        self.max_retries,
+                                        self.retry_delay_secs,
+                                    ) {
+                                        super::super::retry::RetryDecision::Retry(wait) => {
+                                            warn!(
+                                                "Segment {} of {} interrupted ({}); retrying in {:.1}s",
+                                                index, self.download.id, error, wait.as_secs_f64()
+                                            );
+                                            retry_at.insert(index, Instant::now() + wait);
+                                        }
+                                        super::super::retry::RetryDecision::GiveUp => {
+                                            failure = Some(error);
+                                        }
                                     }
                                 }
                             }
