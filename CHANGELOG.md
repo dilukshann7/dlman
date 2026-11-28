@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.14.0] - 2026-11-28
+
+### Added
+
+- Progress-aware download retries: a connection that drops after delivering real data reconnects within about a second and does not consume the retry budget, so long downloads survive repeated resets.
+- Honor server `Retry-After` hints for rate-limited (HTTP 429) and temporarily unavailable (HTTP 503) responses, and retry HTTP 408 and 425.
+
+### Changed
+
+- Retry limits now apply only to attempts that make no progress; parallel segments add a small random delay so they do not reconnect in lockstep.
+- Authentication failures (HTTP 401/403) are reported immediately so the credential prompt appears without waiting through retries.
+- Batch segment writes through a 512 KiB buffer with durable checkpoints, improving disk throughput.
+- Replace fixed transfer deadlines with a 120-second read inactivity timeout, so slow but active transfers are never cut off.
+- The download database now uses SQLite WAL journaling with full synchronous writes for stronger crash safety.
+
+### Fixed
+
+- Completed downloads never overwrite an existing file with the same name; they are saved as `name (n).ext` instead.
+- Preserve and validate partial data after network interruptions and premature end-of-file, verifying resumed ranges, sizes and ETags before continuing.
+- Single-stream downloads now retry from saved progress using the configured retry count and delay.
+- Prevent a database crash ("the len is N but the index is N") that could occur after schema migrations.
+
 ## [1.13.3] - 2026-10-26
 
 ### Added
