@@ -27,9 +27,9 @@
         },
         {
           "name": "ffmpeg",
-          "version": "autobuild-2026-10-17-20-33",
-          "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-10-17-20-33/ffmpeg-N-127617-g94cba3150c-win64-gpl.zip",
-          "sha256": "19852763398ad0a56f9c763c96e0cb7706bec68994b33c77786451b9cc5cee98",
+          "version": "autobuild-2026-11-27-22-48",
+          "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-27-22-48/ffmpeg-N-129341-gfdc95bc577-win64-gpl.zip",
+          "sha256": "b6d00acf09c013d61088dab40bb87745dbb3a1dcbcc6081fdea5673a4a4eb87b",
           "archive": "zip",
           "outputs": {
             "ffmpeg.exe": "ffmpeg.exe",
@@ -63,9 +63,9 @@
         },
         {
           "name": "ffmpeg",
-          "version": "N-127617-g94cba3150c",
-          "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-10-17-20-33/ffmpeg-N-127617-g94cba3150c-linux64-gpl.tar.xz",
-          "sha256": "fd207e0c8536f15940d52935ecb430e0cdfc7b0b5c696e3540207755d0ab70d0",
+          "version": "N-129341-gfdc95bc577",
+          "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-27-22-48/ffmpeg-N-129341-gfdc95bc577-linux64-gpl.tar.xz",
+          "sha256": "e7d02aa7fa2ccee12c60ceaca4d971e1687e892c1bb720229c0449cf4c06a1a9",
           "archive": "tar.xz",
           "outputs": {
             "ffmpeg": "ffmpeg",
