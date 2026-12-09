@@ -3,6 +3,7 @@
 //! A powerful CLI tool for managing downloads with multi-segment acceleration.
 
 mod commands;
+mod verify;
 #[expect(dead_code, reason = "Output helpers are not yet wired into CLI commands.")]
 mod output;
 #[expect(dead_code, reason = "CLI commands do not yet render foreground download progress.")]
@@ -31,7 +32,7 @@ struct Cli {
     verbose: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Action,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -39,6 +40,22 @@ enum OutputFormat {
     Human,
     Json,
     Table,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Print a local file's SHA-256, optionally checking an expected digest (offline)
+    Verify {
+        /// Local file to read
+        file: PathBuf,
+
+        /// Expected SHA-256 digest (64 hexadecimal digits)
+        #[arg(long, value_name = "EXPECTED")]
+        sha256: Option<String>,
+    },
+
+    #[command(flatten)]
+    Managed(Commands),
 }
 
 #[derive(Subcommand)]
@@ -218,12 +235,22 @@ enum ConfigAction {
     Reset,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    match cli.command {
+        Action::Verify { file, sha256 } => verify::run(&file, sha256.as_deref(), cli.output),
+        Action::Managed(command) => run_managed(command, cli.data_dir, cli.output),
+    }
+}
 
+#[tokio::main]
+async fn run_managed(
+    command: Commands,
+    data_dir: Option<PathBuf>,
+    format: OutputFormat,
+) -> Result<()> {
     // Determine data directory
-    let data_dir = cli.data_dir.unwrap_or_else(|| {
+    let data_dir = data_dir.unwrap_or_else(|| {
         dirs::data_dir()
             .map(|d| d.join("dlman"))
             .unwrap_or_else(|| PathBuf::from(".dlman"))
@@ -233,40 +260,40 @@ async fn main() -> Result<()> {
     let core = dlman_core::DlmanCore::new(data_dir).await?;
 
     // Execute command
-    match cli.command {
+    match command {
         Commands::Add {
             url,
             output,
             queue,
             segments: _,
             now: _,
-        } => commands::add_download(&core, &url, output, queue, cli.output).await?,
+        } => commands::add_download(&core, &url, output, queue, format).await?,
 
         Commands::List { status, queue, all } => {
-            commands::list_downloads(&core, status, queue, all, cli.output).await?
+            commands::list_downloads(&core, status, queue, all, format).await?
         }
 
-        Commands::Info { id } => commands::show_info(&core, &id, cli.output).await?,
+        Commands::Info { id } => commands::show_info(&core, &id, format).await?,
 
-        Commands::Pause { id } => commands::pause_download(&core, &id, cli.output).await?,
+        Commands::Pause { id } => commands::pause_download(&core, &id, format).await?,
 
-        Commands::Resume { id } => commands::resume_download(&core, &id, cli.output).await?,
+        Commands::Resume { id } => commands::resume_download(&core, &id, format).await?,
 
-        Commands::Cancel { id } => commands::cancel_download(&core, &id, cli.output).await?,
+        Commands::Cancel { id } => commands::cancel_download(&core, &id, format).await?,
 
         Commands::Delete { id, with_file } => {
-            commands::delete_download(&core, &id, with_file, cli.output).await?
+            commands::delete_download(&core, &id, with_file, format).await?
         }
 
-        Commands::Queue { action } => commands::queue_action(&core, action, cli.output).await?,
+        Commands::Queue { action } => commands::queue_action(&core, action, format).await?,
 
-        Commands::Probe { urls } => commands::probe_urls(&core, urls, cli.output).await?,
+        Commands::Probe { urls } => commands::probe_urls(&core, urls, format).await?,
 
-        Commands::Import { file } => commands::import_data(&core, file, cli.output).await?,
+        Commands::Import { file } => commands::import_data(&core, file, format).await?,
 
-        Commands::Export { output } => commands::export_data(&core, output, cli.output).await?,
+        Commands::Export { output } => commands::export_data(&core, output, format).await?,
 
-        Commands::Config { action } => commands::config_action(&core, action, cli.output).await?,
+        Commands::Config { action } => commands::config_action(&core, action, format).await?,
 
         Commands::Completions { shell } => {
             use clap::CommandFactory;

@@ -68,6 +68,19 @@ dlman delete <ID> [OPTIONS]
   --with-file             Also delete the downloaded file
 ```
 
+### Verify a local file
+
+```bash
+dlman verify archive.zip
+dlman verify archive.zip --sha256 <expected-64-hex-digest>
+dlman --output json verify archive.zip
+```
+
+Verification streams the file without starting the download engine or contacting the network.
+On success it prints the lowercase SHA-256 digest (or a JSON object with a `sha256` field).
+A mismatch, malformed digest, or unreadable file exits nonzero with an error on stderr.
+A match establishes that the bytes agree with the expected digest; get that digest from a trusted source.
+
 ### Queue Management
 
 ```bash
