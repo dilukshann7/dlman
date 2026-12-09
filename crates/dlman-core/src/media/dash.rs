@@ -79,21 +79,23 @@ struct AdaptationSet {
 fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+    // Close self-closing elements through the same path as explicit end tags.
+    reader.config_mut().expand_empty_elements = true;
 
     let mut adaptation_sets: Vec<AdaptationSet> = Vec::new();
     let mut current_as: Option<AdaptationSet> = None;
     let mut current_rep: Option<Representation> = None;
     let mut in_segment_list = false;
+    let mut in_base_url = false;
     let mut duration_secs: f64 = 0.0;
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                match name.as_str() {
-                    "MPD" => {
+            Ok(Event::Start(ref e)) => {
+                match e.name().as_ref() {
+                    b"MPD" => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"mediaPresentationDuration" {
                                 let val = String::from_utf8_lossy(&attr.value);
@@ -101,7 +103,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                             }
                         }
                     }
-                    "AdaptationSet" => {
+                    b"AdaptationSet" => {
                         let mut a = AdaptationSet::default();
                         for attr in e.attributes().flatten() {
                             let key = attr.key.as_ref();
@@ -114,7 +116,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                         }
                         current_as = Some(a);
                     }
-                    "Representation" => {
+                    b"Representation" => {
                         let mut r = Representation::default();
                         // Inherit from AdaptationSet
                         if let Some(ref a) = current_as {
@@ -141,7 +143,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                         }
                         current_rep = Some(r);
                     }
-                    "SegmentTemplate" => {
+                    b"SegmentTemplate" => {
                         let mut target = if current_rep.is_some() {
                             current_rep.as_mut()
                         } else {
@@ -153,17 +155,15 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                             match key {
                                 b"media" => {
                                     if let Some(ref mut r) = target {
-                                        r.seg_tpl_media = Some(val.clone());
-                                    }
-                                    if let Some(ref mut a) = current_as {
+                                        r.seg_tpl_media = Some(val);
+                                    } else if let Some(ref mut a) = current_as {
                                         a.seg_tpl_media = Some(val);
                                     }
                                 }
                                 b"initialization" => {
                                     if let Some(ref mut r) = target {
-                                        r.seg_tpl_init = Some(val.clone());
-                                    }
-                                    if let Some(ref mut a) = current_as {
+                                        r.seg_tpl_init = Some(val);
+                                    } else if let Some(ref mut a) = current_as {
                                         a.seg_tpl_init = Some(val);
                                     }
                                 }
@@ -171,8 +171,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                                     let n = val.parse().unwrap_or(1);
                                     if let Some(ref mut r) = target {
                                         r.seg_tpl_start = n;
-                                    }
-                                    if let Some(ref mut a) = current_as {
+                                    } else if let Some(ref mut a) = current_as {
                                         a.seg_tpl_start = n;
                                     }
                                 }
@@ -180,8 +179,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                                     let n = val.parse().unwrap_or(1);
                                     if let Some(ref mut r) = target {
                                         r.seg_tpl_timescale = n;
-                                    }
-                                    if let Some(ref mut a) = current_as {
+                                    } else if let Some(ref mut a) = current_as {
                                         a.seg_tpl_timescale = n;
                                     }
                                 }
@@ -189,8 +187,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                                     let n = val.parse().unwrap_or(0);
                                     if let Some(ref mut r) = target {
                                         r.seg_tpl_duration = n;
-                                    }
-                                    if let Some(ref mut a) = current_as {
+                                    } else if let Some(ref mut a) = current_as {
                                         a.seg_tpl_duration = n;
                                     }
                                 }
@@ -198,11 +195,11 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                             }
                         }
                     }
-                    "BaseURL" => { /* text content handled in Event::Text */ }
-                    "SegmentList" => {
+                    b"BaseURL" => in_base_url = true,
+                    b"SegmentList" => {
                         in_segment_list = true;
                     }
-                    "SegmentURL" => {
+                    b"SegmentURL" => {
                         if in_segment_list {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"media" {
@@ -218,7 +215,7 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(ref t)) => {
+            Ok(Event::Text(ref t)) if in_base_url => {
                 let text = t.unescape().unwrap_or_default().to_string();
                 if !text.trim().is_empty() {
                     if let Some(ref mut r) = current_rep {
@@ -227,21 +224,21 @@ fn parse_mpd(xml: &str) -> Result<(Vec<AdaptationSet>, f64), DlmanError> {
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                match name.as_str() {
-                    "Representation" => {
+                match e.name().as_ref() {
+                    b"Representation" => {
                         if let Some(r) = current_rep.take() {
                             if let Some(ref mut a) = current_as {
                                 a.representations.push(r);
                             }
                         }
                     }
-                    "AdaptationSet" => {
+                    b"AdaptationSet" => {
                         if let Some(a) = current_as.take() {
                             adaptation_sets.push(a);
                         }
                     }
-                    "SegmentList" => {
+                    b"BaseURL" => in_base_url = false,
+                    b"SegmentList" => {
                         in_segment_list = false;
                     }
                     _ => {}
@@ -502,6 +499,26 @@ mod tests {
         assert_eq!(sets[0].representations.len(), 2);
         assert_eq!(sets[0].representations[0].height, Some(720));
         assert_eq!(sets[0].representations[1].height, Some(480));
+    }
+
+    #[test]
+    fn representation_scopes_do_not_leak() {
+        let xml = r#"<MPD><Period><AdaptationSet>
+          <SegmentTemplate media="common-$Number$.m4s" initialization="init.m4s" startNumber="2" timescale="10" duration="20"/>
+          <Representation id="special">
+            <SegmentTemplate media="special-$Number$.m4s" initialization="custom.m4s" startNumber="4" timescale="30" duration="60"/>
+          </Representation>
+          <Representation id="normal"/>
+          <Representation id="file"><BaseURL>normal.mp4</BaseURL><Label>Normal quality</Label></Representation>
+        </AdaptationSet></Period></MPD>"#;
+        let (sets, _) = parse_mpd(xml).unwrap();
+        let reps = &sets[0].representations;
+        assert_eq!(reps.len(), 3);
+        assert_eq!(reps[0].seg_tpl_media.as_deref(), Some("special-$Number$.m4s"));
+        assert_eq!(reps[1].seg_tpl_media.as_deref(), Some("common-$Number$.m4s"));
+        assert_eq!(reps[1].seg_tpl_init.as_deref(), Some("init.m4s"));
+        assert_eq!((reps[1].seg_tpl_start, reps[1].seg_tpl_timescale, reps[1].seg_tpl_duration), (2, 10, 20));
+        assert_eq!(reps[2].base_url.as_deref(), Some("normal.mp4"));
     }
 
     #[test]

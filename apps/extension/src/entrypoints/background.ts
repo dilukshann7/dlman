@@ -4,6 +4,7 @@ import { canonicalYoutubeUrl, isYoutubeHost } from '../../../../shared/youtube.m
 import { handleYoutubeVerificationMessage } from '@/lib/youtube-verification';
 import { handleWebMediaCaptureMessage, setupWebMediaCapture } from '@/lib/web-media-capture';
 import { defineBackground } from 'wxt/sandbox';
+import { handoffBrowserDownload, isTransferableUrl } from '@/lib/download-handoff';
 import { getDlmanClient, resetDlmanClient } from '@/lib/api-client';
 import type { WsEvent } from '@/lib/api-client';
 import { settingsStorage, disabledSitesStorage } from '@/lib/storage';
@@ -30,7 +31,7 @@ export default defineBackground(() => {
 
   async function init() {
     // Load settings
-    currentSettings = await settingsStorage.get();
+    currentSettings = await initialSettings;
     console.log('[DLMan] Settings loaded:', currentSettings);
 
     // Set up context menus
@@ -58,9 +59,6 @@ export default defineBackground(() => {
 
     // Try to connect to DLMan
     await connectToDlman();
-
-    // Set up download interception
-    setupDownloadInterception();
 
     // Set up webRequest-based stream detection
     setupStreamDetection();
@@ -104,18 +102,9 @@ export default defineBackground(() => {
     });
   }
 
-  async function connectToDlman() {
-    if (!currentSettings?.enabled) {
-      connectionStatus = 'disconnected';
-      updateBadge();
-      return;
-    }
-
-    connectionStatus = 'connecting';
-    updateBadge();
-
-    const client = getDlmanClient({
-      port: currentSettings.port,
+  function configuredClient(port: number) {
+    return getDlmanClient({
+      port,
       onConnect: () => {
         resumeAutomaticMedia();
         connectionStatus = 'connected';
@@ -154,6 +143,19 @@ export default defineBackground(() => {
         console.error('[DLMan] Server error:', error);
       },
     });
+  }
+
+  async function connectToDlman() {
+    if (!currentSettings?.enabled) {
+      connectionStatus = 'disconnected';
+      updateBadge();
+      return;
+    }
+
+    connectionStatus = 'connecting';
+    updateBadge();
+
+    const client = configuredClient(currentSettings.port);
 
     // First check if the app is even running
     const isRunning = await client.ping();
@@ -394,15 +396,17 @@ export default defineBackground(() => {
 
   function setupDownloadInterception() {
     browser.downloads.onCreated.addListener(async (downloadItem) => {
-      if (!currentSettings?.enabled || !currentSettings?.autoIntercept) {
+      const settings = currentSettings ?? await initialSettings;
+      if (!settings.enabled || !settings.autoIntercept || downloadItem.byExtensionId === browser.runtime.id) {
         return;
       }
 
       const url = downloadItem.url;
-      const matchesPattern = url && isDownloadableUrl(url, currentSettings.interceptPatterns);
+      if (!isTransferableUrl(url)) return;
+      const matchesPattern = isDownloadableUrl(url, settings.interceptPatterns);
       const matchesMimeType = isDownloadableMimeType(downloadItem.mime);
 
-      if (!url || (!matchesPattern && !matchesMimeType)) {
+      if (!matchesPattern && !matchesMimeType) {
         return;
       }
 
@@ -412,15 +416,15 @@ export default defineBackground(() => {
         const isDisabled = await disabledSitesStorage.isDisabled(hostname);
         if (isDisabled) return;
       } catch {
-        // Invalid URL, skip
+        return; // Unreadable site policy: leave the original alone.
       }
 
-      // Check if DLMan is available
-      const client = getDlmanClient();
+      // A cold-worker download may arrive before the WebSocket initializes.
+      const client = configuredClient(settings.port);
       const isAvailable = await client.ping();
 
       if (!isAvailable) {
-        if (currentSettings.fallbackToBrowser) {
+        if (settings.fallbackToBrowser) {
           console.log('[DLMan] App not running, using browser download');
           return;
         }
@@ -433,18 +437,17 @@ export default defineBackground(() => {
         return;
       }
 
-      // Cancel browser download and hand off to DLMan
-      try {
-        await browser.downloads.cancel(downloadItem.id);
-        await browser.downloads.erase({ id: downloadItem.id });
-      } catch (error) {
-        console.error('[DLMan] Failed to cancel browser download:', error);
+      const result = await handoffBrowserDownload(downloadItem.id, browser.downloads, () =>
+        submitToDesktop(client, url, downloadItem.referrer, downloadItem.filename)
+      );
+      if (result.status === 'redirected') {
+        showToastInTab(1);
+      } else if (result.status === 'failed') {
+        browser.notifications.create({
+          type: 'basic', iconUrl: 'icon/128.png', title: 'DLMan could not take over',
+          message: 'Your original download was left in the browser.',
+        });
       }
-
-      await handleDownload(url, downloadItem.referrer, downloadItem.filename);
-
-      // Show in-page toast so the user knows the download was redirected
-      showToastInTab(1);
     });
   }
 
@@ -556,6 +559,18 @@ export default defineBackground(() => {
       return;
     }
 
+    const result = await submitToDesktop(client, url, referrer, suggestedFilename);
+    if (!result.success) {
+      browser.notifications.create({
+        type: 'basic', iconUrl: 'icon/128.png', title: 'DLMan Error',
+        message: result.error || 'Failed to send download to DLMan',
+      });
+    }
+  }
+
+  async function submitToDesktop(
+    client: ReturnType<typeof getDlmanClient>, url: string, referrer?: string, suggestedFilename?: string,
+  ) {
     // Read browser cookies for this domain — enables session-authenticated downloads
     const cookies = isYoutubeHost(url) ? undefined : await getCookiesForUrl(url);
 
@@ -573,7 +588,7 @@ export default defineBackground(() => {
         if (tabs[0]?.title) pageTitle = tabs[0].title;
       } catch { /* ignore */ }
 
-      const result = await client.downloadMedia({
+      return client.downloadMedia({
         media: {
           id: `manual-${Date.now()}`,
           page_url: referrer || '',
@@ -587,34 +602,15 @@ export default defineBackground(() => {
         },
         variant_index: undefined,
       });
-
-      if (!result.success) {
-        browser.notifications.create({
-          type: 'basic',
-          iconUrl: 'icon/128.png',
-          title: 'DLMan Error',
-          message: result.error || 'Failed to start media download',
-        });
-      }
-      return;
     }
 
     // Regular file — open the download dialog in the desktop app
-    const result = await client.showDialog({
+    return client.showDialog({
       url,
       filename: suggestedFilename || extractFilename(url),
       referrer,
       cookies,
     });
-
-    if (!result.success) {
-      browser.notifications.create({
-        type: 'basic',
-        iconUrl: 'icon/128.png',
-        title: 'DLMan Error',
-        message: result.error || 'Failed to open download dialog',
-      });
-    }
   }
 
   /**
@@ -894,6 +890,9 @@ export default defineBackground(() => {
     }
   });
 
-  // Initialize
+  // Register synchronously so a download that wakes the MV3 worker is not
+  // missed while the menus and the desktop connection are being initialized.
+  const initialSettings = settingsStorage.get();
+  setupDownloadInterception();
   init();
 });

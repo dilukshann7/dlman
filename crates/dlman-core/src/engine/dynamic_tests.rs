@@ -743,3 +743,85 @@ async fn deletion_waits_for_split_workers_and_removes_all_parts_and_staging() {
         }
     }
 }
+
+#[tokio::test]
+async fn publication_single_part_is_zero_copy_and_survives_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut task, partial) = finished_publish_task(root.path(), b"abc").await;
+    let final_path = task.download.destination.join(&task.download.filename);
+    // The zero-copy guarantee is conditional on hard-link support.
+    let probe = root.path().join("fs-link-probe");
+    if std::fs::hard_link(&partial, &probe).is_err() { return; }
+    std::fs::remove_file(probe).unwrap();
+    assert_eq!(task.merge_segments().await.unwrap(), vec![3]);
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"abc");
+    // Change one byte in this test-only input to confirm the files share storage,
+    // rather than comparing platform-specific inode/Windows file-index APIs.
+    tokio::fs::write(&partial, b"xyz").await.unwrap();
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"xyz");
+    task.cleanup_segments().await;
+    assert!(!partial.exists());
+    assert_eq!(tokio::fs::read(final_path).await.unwrap(), b"xyz");
+}
+
+async fn finished_publish_task(root: &std::path::Path, bytes: &[u8]) -> (DownloadTask, PathBuf) {
+    let mut job = download(root, "https://example.com/file");
+    let n = bytes.len() as u64;
+    job.filename = "report.pdf".into();
+    job.size = Some(n);
+    let mut segment = Segment::new(0, 0, n - 1);
+    segment.complete = true;
+    segment.downloaded = n;
+    job.segments = vec![segment];
+    let id = job.id;
+    let (task, _) = make_task(root, job, 1).await;
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    let part = task.temp_dir.join(format!("{id}_segment_0.part"));
+    tokio::fs::write(&part, bytes).await.unwrap();
+    (task, part)
+}
+
+#[tokio::test]
+async fn publication_retry_does_not_truncate_stale_linked_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut task, partial) = finished_publish_task(root.path(), b"hello").await;
+    tokio::fs::create_dir_all(&task.download.destination).await.unwrap();
+    let stale = task.download.destination.join(format!(".{}.assembling", task.download.id));
+    if std::fs::hard_link(&partial, &stale).is_err() { return; }
+    assert_eq!(task.merge_segments().await.unwrap(), vec![5]);
+    assert_eq!(tokio::fs::read(partial).await.unwrap(), b"hello");
+    assert!(!stale.exists());
+}
+
+#[tokio::test]
+async fn publication_concurrent_same_name_preserves_both_files() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut first, _) = finished_publish_task(root.path(), b"one").await;
+    let (mut second, _) = finished_publish_task(root.path(), b"two").await;
+    let (a, b) = tokio::join!(first.merge_segments(), second.merge_segments());
+    assert_eq!(a.unwrap(), vec![3]);
+    assert_eq!(b.unwrap(), vec![3]);
+    assert_ne!(first.download.filename, second.download.filename);
+    for (task, bytes) in [(&first, b"one"), (&second, b"two")] {
+        assert_eq!(tokio::fs::read(task.download.destination.join(&task.download.filename)).await.unwrap(), bytes);
+    }
+}
+
+
+#[tokio::test]
+async fn publication_optional_second_volume_preserves_part_and_bytes() {
+    let Some(other) = std::env::var_os("DLMAN_TEST_OTHER_VOLUME") else { return };
+    let root = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir_in(other).unwrap();
+    let (mut task, partial) = finished_publish_task(root.path(), b"abc").await;
+    task.download.destination = dest.path().to_path_buf();
+    assert!(std::fs::hard_link(&partial, dest.path().join("fs-link-probe")).is_err(),
+        "DLMAN_TEST_OTHER_VOLUME must be a separate filesystem");
+    assert_eq!(task.merge_segments().await.unwrap(), vec![3]);
+    let output = dest.path().join(&task.download.filename);
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), b"abc");
+    tokio::fs::write(&partial, b"xyz").await.unwrap();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), b"abc");
+    task.cleanup_segments().await;
+    assert!(!partial.exists());
+}

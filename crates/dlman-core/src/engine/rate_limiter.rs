@@ -1,209 +1,257 @@
-//! Token bucket rate limiter for global speed control
-//!
-//! Implements a token bucket algorithm to accurately limit download speed
-//! across all active downloads and segments. Uses a sliding window approach
-//! for more accurate rate limiting with multiple concurrent segments.
+//! A one-second token bucket shared by the workers of a download.
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+// Fixed-point byte credit: one byte per second earns one unit per nanosecond.
+const BYTE: u128 = 1_000_000_000;
 
-/// Global rate limiter using token bucket algorithm
-/// This limiter is shared across ALL segments of ALL downloads
 #[derive(Clone)]
 pub struct RateLimiter {
-    state: Arc<Mutex<RateLimiterState>>,
+    inner: Arc<Inner>,
 }
 
-struct RateLimiterState {
-    /// Maximum tokens (bytes) in the bucket
-    capacity: u64,
-    /// Current available tokens
-    tokens: f64,
-    /// Last token refill time
+struct Inner {
+    state: Mutex<Bucket>,
+    unlimited: AtomicBool,
+    changed: Notify,
+}
+
+struct Bucket {
+    rate: u64, // 0 means unlimited.
+    credit: u128,
     last_refill: Instant,
-    /// Tokens added per second (the speed limit)
-    refill_rate: u64,
-    /// Whether this is an unlimited limiter
-    is_unlimited: bool,
-    /// Track bytes transferred in the last window for accurate rate calculation
-    window_bytes: u64,
-    /// Window start time
-    window_start: Instant,
+}
+
+impl Bucket {
+    fn refill(&mut self, now: Instant) {
+        let earned = (self.rate as u128).saturating_mul((now - self.last_refill).as_nanos());
+        self.credit = self
+            .credit
+            .saturating_add(earned)
+            .min(self.rate as u128 * BYTE);
+        self.last_refill = now;
+    }
+}
+
+fn normalized(rate: u64) -> u64 {
+    if rate == u64::MAX {
+        0
+    } else {
+        rate
+    }
 }
 
 impl RateLimiter {
-    /// Create a new rate limiter with a given bytes-per-second limit
     pub fn new(bytes_per_second: u64) -> Self {
-        // Use 1 second capacity for smoother rate limiting
-        // This allows better distribution among multiple segments
-        let capacity = bytes_per_second;
-        
+        let rate = normalized(bytes_per_second);
         Self {
-            state: Arc::new(Mutex::new(RateLimiterState {
-                capacity,
-                tokens: capacity as f64, // Start with full bucket
-                last_refill: Instant::now(),
-                refill_rate: bytes_per_second,
-                is_unlimited: false,
-                window_bytes: 0,
-                window_start: Instant::now(),
-            })),
+            inner: Arc::new(Inner {
+                state: Mutex::new(Bucket {
+                    rate,
+                    credit: rate as u128 * BYTE,
+                    last_refill: Instant::now(),
+                }),
+                unlimited: AtomicBool::new(rate == 0),
+                changed: Notify::new(),
+            }),
         }
     }
-    
-    /// Create an unlimited rate limiter (no throttling)
+
     pub fn unlimited() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(RateLimiterState {
-                capacity: u64::MAX,
-                tokens: f64::MAX,
-                last_refill: Instant::now(),
-                refill_rate: u64::MAX,
-                is_unlimited: true,
-                window_bytes: 0,
-                window_start: Instant::now(),
-            })),
-        }
+        Self::new(0)
     }
-    
-    /// Update the speed limit
+
     pub async fn set_limit(&self, bytes_per_second: u64) {
-        let mut state = self.state.lock().await;
-        if bytes_per_second == 0 || bytes_per_second == u64::MAX {
-            // Unlimited
-            state.capacity = u64::MAX;
-            state.refill_rate = u64::MAX;
-            state.tokens = f64::MAX;
-            state.is_unlimited = true;
-        } else {
-            // Use full second capacity
-            state.capacity = bytes_per_second;
-            state.refill_rate = bytes_per_second;
-            state.is_unlimited = false;
-            // Don't let tokens exceed new capacity
-            state.tokens = (state.tokens).min(bytes_per_second as f64);
+        let rate = normalized(bytes_per_second);
+        let mut state = self.inner.state.lock().await;
+        if state.rate == rate {
+            return;
         }
+        let previous = state.rate;
+        state.refill(Instant::now()); // Time before this change earns credit at the old rate.
+        state.rate = rate;
+        let capacity = rate as u128 * BYTE;
+        state.credit = if previous == 0 {
+            capacity
+        } else {
+            state.credit.min(capacity)
+        };
+        self.inner.unlimited.store(rate == 0, Ordering::Release);
+        drop(state);
+        self.inner.changed.notify_waiters();
     }
-    
-    /// Acquire tokens for downloading `bytes` amount of data
-    /// This will block until enough tokens are available
-    pub async fn acquire(&self, bytes: u64) {
-        // For small requests, process immediately to avoid excessive waiting
-        let bytes_to_acquire = bytes.min(16384); // Cap at 16KB per acquire call
-        
+
+    /// Account for the entire chunk, even if it is larger than a full bucket.
+    pub async fn acquire(&self, mut bytes: u64) {
+        if bytes == 0 || self.inner.unlimited.load(Ordering::Acquire) {
+            return;
+        }
         loop {
-            let wait_time = {
-                let mut state = self.state.lock().await;
-                
-                // Unlimited: return immediately
-                if state.is_unlimited {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            let wait = {
+                let mut state = self.inner.state.lock().await;
+                let rate = state.rate;
+                if rate == 0 {
                     return;
                 }
-                
-                // Refill tokens based on elapsed time
-                self.refill_tokens(&mut state);
-                
-                // If we have enough tokens, consume and return
-                if state.tokens >= bytes_to_acquire as f64 {
-                    state.tokens -= bytes_to_acquire as f64;
-                    state.window_bytes += bytes_to_acquire;
+                state.refill(Instant::now());
+                let available = (state.credit / BYTE) as u64;
+                let spent = bytes.min(available);
+                state.credit -= spent as u128 * BYTE;
+                bytes -= spent;
+                if bytes == 0 {
                     return;
                 }
-                
-                // Not enough tokens - calculate wait time
-                // Wait for just a small slice to allow other segments fair access
-                let needed = bytes_to_acquire as f64 - state.tokens;
-                let wait_secs = needed / state.refill_rate as f64;
-                
-                // Cap wait time to 50ms for responsiveness
-                let wait = Duration::from_secs_f64(wait_secs.min(0.05));
-                
-                wait
+                // Wait for up to ~50ms worth of credit, never more than capacity.
+                // There is no future reservation to strand if the caller cancels.
+                let quantum = bytes.min((rate / 20).max(1));
+                let missing = quantum as u128 * BYTE - state.credit;
+                // Register under the lock so a concurrent limit change cannot be missed.
+                changed.as_mut().enable();
+                Duration::from_nanos(missing.div_ceil(rate as u128) as u64)
             };
-            
-            // Wait outside the lock so other segments can also check
-            if wait_time > Duration::ZERO {
-                tokio::time::sleep(wait_time).await;
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = tokio::time::sleep(wait) => {},
             }
         }
     }
-    
-    /// Non-blocking try to acquire tokens
-    /// Returns true if tokens were acquired, false otherwise
+
+    /// All-or-nothing non-blocking acquisition; requests above capacity cannot fit.
     pub async fn try_acquire(&self, bytes: u64) -> bool {
-        let mut state = self.state.lock().await;
-        
-        if state.is_unlimited {
+        if bytes == 0 || self.inner.unlimited.load(Ordering::Acquire) {
             return true;
         }
-        
-        self.refill_tokens(&mut state);
-        
-        if state.tokens >= bytes as f64 {
-            state.tokens -= bytes as f64;
-            state.window_bytes += bytes;
-            true
-        } else {
-            false
+        let mut state = self.inner.state.lock().await;
+        if state.rate == 0 {
+            return true;
         }
-    }
-    
-    /// Refill tokens based on elapsed time
-    fn refill_tokens(&self, state: &mut RateLimiterState) {
-        if state.is_unlimited {
-            return;
+        state.refill(Instant::now());
+        let cost = bytes as u128 * BYTE;
+        if state.credit < cost {
+            return false;
         }
-        
-        let now = Instant::now();
-        let elapsed = now.duration_since(state.last_refill);
-        let elapsed_secs = elapsed.as_secs_f64();
-        
-        if elapsed_secs > 0.001 { // Only refill if at least 1ms has passed
-            let new_tokens = elapsed_secs * state.refill_rate as f64;
-            state.tokens = (state.tokens + new_tokens).min(state.capacity as f64);
-            state.last_refill = now;
-        }
-        
-        // Reset window stats every second
-        if now.duration_since(state.window_start).as_secs() >= 1 {
-            state.window_bytes = 0;
-            state.window_start = now;
-        }
+        state.credit -= cost;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[tokio::test]
     async fn test_rate_limiter_basic() {
         let limiter = RateLimiter::new(1000); // 1KB/s
-        
+
         let start = Instant::now();
         limiter.acquire(500).await; // Should be immediate
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() < 50);
-        
+
         limiter.acquire(500).await; // Should also be immediate
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() < 50);
-        
+
         limiter.acquire(500).await; // Should wait ~0.5s
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() >= 400);
     }
-    
+
     #[tokio::test]
     async fn test_rate_limiter_unlimited() {
         let limiter = RateLimiter::unlimited();
-        
+
         let start = Instant::now();
         for _ in 0..100 {
             limiter.acquire(10000).await;
         }
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() < 50);
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::RateLimiter;
+    use tokio::time::{advance, timeout, Duration, Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn bills_all_bytes_when_one_chunk_exceeds_16k() {
+        let limiter = RateLimiter::new(16_384);
+        let started = Instant::now();
+        timeout(Duration::from_secs(4), limiter.acquire(65_536))
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chunk_larger_than_a_small_bucket_makes_progress() {
+        let limiter = RateLimiter::new(1024);
+        let started = Instant::now();
+        timeout(Duration::from_millis(3200), limiter.acquire(4096))
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_limit_charges_concurrent_workers_once_per_byte() {
+        let limiter = RateLimiter::new(4096);
+        let started = Instant::now();
+        timeout(Duration::from_millis(3400), async {
+            tokio::join!(limiter.acquire(8192), limiter.acquire(8192));
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_or_cancelling_waiters_does_not_stall_the_limiter() {
+        let limiter = RateLimiter::new(10);
+        limiter.acquire(10).await;
+        let waiting = tokio::spawn({
+            let l = limiter.clone();
+            async move { l.acquire(10_000).await }
+        });
+        let cancelled = tokio::spawn({
+            let l = limiter.clone();
+            async move { l.acquire(100).await }
+        });
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        limiter.set_limit(0).await;
+        tokio::task::yield_now().await;
+        assert!(
+            waiting.is_finished(),
+            "limit change must wake waiting workers"
+        );
+        waiting.await.unwrap();
+        limiter.set_limit(128).await;
+        assert!(limiter.try_acquire(128).await);
+        assert!(!limiter.try_acquire(1).await);
+        advance(Duration::from_millis(500)).await;
+        assert!(limiter.try_acquire(64).await);
+        assert!(!limiter.try_acquire(1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_constructor_is_unlimited_and_zero_byte_acquires_are_free() {
+        let limiter = RateLimiter::new(0);
+        timeout(Duration::from_millis(1), limiter.acquire(65_536))
+            .await
+            .unwrap();
+        limiter.set_limit(1).await;
+        assert!(limiter.try_acquire(0).await);
+        assert!(limiter.try_acquire(1).await);
     }
 }

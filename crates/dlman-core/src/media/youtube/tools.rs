@@ -331,7 +331,7 @@ mod tests {
             );
             let error = process_failure(stderr.as_bytes(), "Inspection failed.").to_string();
             assert!(error.contains("bot check"), "{error}");
-            assert!(error.contains("public"), "{error}");
+            assert!(error.to_ascii_lowercase().contains("public videos"), "{error}");
             assert!(!error.contains("secret"));
             assert!(!error.contains("cookies.txt"));
             assert!(!error.contains("Inspection failed."));

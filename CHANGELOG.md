@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.15.0] - 2026-12-09
+
+### Added
+
+- Offline SHA-256 verification for the source CLI with dlman verify. Supply an expected digest to check a downloaded file without connecting to a server.
+
+### Changed
+
+- Validated single-part downloads can finish without a second full-file copy on supported filesystems. Downloads on different drives still use a durable copy.
+
+### Fixed
+
+- Speed limits account for every received byte and continue to make progress at low limits.
+- Crash recovery revalidates an unconfirmed segment without re-downloading verified neighboring segments.
+- Concurrent downloads do not overwrite an existing file with the same name.
+- DASH playback manifests retain self-closing quality variants and keep each variant's segment template separate.
+- The browser extension keeps the original browser download active until DLMan acknowledges the handoff, and leaves it alone if DLMan rejects the request or times out.
+
 ## [1.14.0] - 2026-11-28
 
 ### Added

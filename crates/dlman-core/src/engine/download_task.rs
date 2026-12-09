@@ -118,15 +118,6 @@ fn appdata_has_room_for(app_data_dir: &Path, size: Option<u64>) -> bool {
     }
 }
 
-/// Whether anything (file, directory or dangling link) already occupies `path`.
-/// Errors other than "not found" count as taken so we never overwrite blindly.
-async fn path_is_taken(path: &Path) -> bool {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => true,
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
-}
-
 /// A download task that manages multiple segment workers
 pub struct DownloadTask {
     pub download: Download,
@@ -801,10 +792,11 @@ impl DownloadTask {
             if length < segment.downloaded || (!segment.is_unknown_size() && length > segment.size()) {
                 return Err(super::refresh::invalid("Partial segment length is inconsistent; file was preserved."));
             }
+            // Only the worker's durable, validated EOF checkpoint certifies completion.
+            // A crash may leave a full-length part even while the response is unfinished.
+            segment.complete &= length == segment.downloaded
+                && (segment.is_unknown_size() || length == segment.size());
             segment.downloaded = length;
-            if !segment.is_unknown_size() {
-                segment.complete = length == segment.size();
-            }
             self.db.update_segment_progress(self.download.id, segment.index, length, segment.complete).await?;
             total = total.checked_add(length).ok_or_else(|| super::refresh::invalid("Invalid partial segment size."))?;
         }
@@ -814,90 +806,119 @@ impl DownloadTask {
         Ok(())
     }
 
-    /// Merge all segment temp files into the final file.
-    /// Returns actual sizes in the same byte order as self.download.segments.
+    /// Publish only a complete map, keeping the segment files until the completion
+    /// transaction succeeds. The staging name lives on the destination volume.
     async fn merge_segments(&mut self) -> Result<Vec<u64>, DlmanError> {
-        let result = self.assemble_segments().await;
-        if result.is_err() {
-            let staging = self.download.destination.join(format!(".{}.assembling", self.download.id));
-            let _ = tokio::fs::remove_file(staging).await;
-        }
-        result
-    }
-
-    async fn assemble_segments(&mut self) -> Result<Vec<u64>, DlmanError> {
         self.download.segments.sort_by_key(|segment| segment.start);
         super::segmentation::validate_map(&self.download.segments, self.download.size, true)?;
-        let final_path = self.download.destination.join(&self.download.filename);
-        let mut segment_sizes = Vec::with_capacity(self.download.segments.len());
+        let mut sizes = Vec::with_capacity(self.download.segments.len());
+        let mut parts = Vec::with_capacity(self.download.segments.len());
         for segment in &self.download.segments {
             let path = self.temp_dir.join(format!("{}_segment_{}.part", self.download.id, segment.index));
-            let length = tokio::fs::metadata(path).await?.len();
-            if length != segment.downloaded || (!segment.is_unknown_size() && length != segment.size()) {
+            let meta = tokio::fs::symlink_metadata(&path).await?;
+            if !meta.is_file() || meta.len() != segment.downloaded
+                || (!segment.is_unknown_size() && meta.len() != segment.size()) {
                 return Err(super::refresh::invalid("Partial segment length is inconsistent; file was preserved."));
             }
-            segment_sizes.push(length);
+            sizes.push(meta.len());
+            parts.push(path);
         }
-        tokio::fs::create_dir_all(&self.download.destination).await?;
-        // Staging is on the destination volume. Its unique name cannot collide
-        // with another download, and no partial is removed until publication.
-        let staging = self.download.destination.join(format!(".{}.assembling", self.download.id));
-        let mut output = OpenOptions::new().create(true).write(true).truncate(true).open(&staging).await?;
-        for segment in &self.download.segments {
-            self.check_assembly_control()?;
-            let path = self.temp_dir.join(format!("{}_segment_{}.part", self.download.id, segment.index));
-            let mut input = File::open(path).await?;
-            let mut buffer = vec![0u8; 1024 * 1024]; // 1MB buffer
-            let mut copied = 0u64;
-            loop {
-                self.check_assembly_control()?;
-                let length = input.read(&mut buffer).await?;
-                if length == 0 { break; }
-                output.write_all(&buffer[..length]).await?;
-                copied += length as u64;
-            }
-            if copied != segment.downloaded {
-                return Err(super::refresh::invalid("Partial segment changed during assembly; files were preserved."));
-            }
-        }
-        output.flush().await?;
-        output.sync_all().await?;
-        drop(output);
         self.check_assembly_control()?;
-        let final_path = self.non_clobbering_path(final_path).await?;
-        tokio::fs::rename(&staging, &final_path).await?;
-        Ok(segment_sizes)
+        tokio::fs::create_dir_all(&self.download.destination).await?;
+        let path = self.download.destination.join(format!(".{}.assembling", self.download.id));
+        // Interrupted staging might itself be a link to a completed part. Never
+        // truncate it in place: unlink only this job's reserved staging entry.
+        match tokio::fs::remove_file(&path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        // Segment workers flush and sync before committing their completion bit.
+        // A link to that validated file needs no second full read, write or file
+        // sync. Custom scratch volumes and filesystems without hard links take
+        // the normal copy path. Neither path removes a part before DB completion.
+        let linked = if let [part] = parts.as_slice() {
+            match tokio::fs::hard_link(part, &path).await {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                Err(_) => false,
+            }
+        } else { false };
+        let staging;
+        if linked {
+            staging = tempfile::TempPath::from_path(path);
+            let meta = tokio::fs::symlink_metadata(&*staging).await?;
+            if !meta.is_file() || meta.len() != sizes[0] {
+                return Err(super::refresh::invalid("Partial segment changed during publication."));
+            }
+        } else {
+            let mut output = OpenOptions::new().create_new(true).write(true).open(&path).await?;
+            staging = tempfile::TempPath::from_path(path);
+            let mut buffer = vec![0u8; 1024 * 1024];
+            for (part, expected) in parts.iter().zip(&sizes) {
+                self.check_assembly_control()?;
+                let mut input = File::open(part).await?;
+                let mut copied = 0u64;
+                loop {
+                    self.check_assembly_control()?;
+                    let length = input.read(&mut buffer).await?;
+                    if length == 0 { break; }
+                    output.write_all(&buffer[..length]).await?;
+                    copied += length as u64;
+                }
+                if copied != *expected {
+                    return Err(super::refresh::invalid("Partial segment changed during assembly; files were preserved."));
+                }
+            }
+            output.flush().await?;
+            output.sync_all().await?;
+        }
+        self.publish_staging(staging).await?;
+        Ok(sizes)
     }
 
-    /// Publishing renames over the target, which would silently destroy a file
-    /// the user created (or copied in) under the same name while this download
-    /// was running. Pick the next free "name (n).ext" instead and record it.
-    async fn non_clobbering_path(&mut self, final_path: PathBuf) -> Result<PathBuf, DlmanError> {
-        if !path_is_taken(&final_path).await {
-            return Ok(final_path);
-        }
-        let (stem, extension) = crate::filename::split_stem_ext(&self.download.filename);
-        let (stem, extension) = (stem.to_string(), extension.map(str::to_string));
-        for n in 1..10_000u32 {
-            let candidate = match &extension {
-                Some(extension) => format!("{stem} ({n}).{extension}"),
-                None => format!("{stem} ({n})"),
+    /// Checking for an unused name is advisory: only persist_noclobber may
+    /// publish it. A concurrent writer that wins the race keeps their file.
+    async fn publish_staging(&mut self, mut staging: tempfile::TempPath) -> Result<(), DlmanError> {
+        let original = self.download.filename.clone();
+        let (stem, extension) = crate::filename::split_stem_ext(&original);
+        for n in 0..10_000u32 {
+            self.check_assembly_control()?;
+            let name = if n == 0 { original.clone() } else {
+                match extension {
+                    Some(ext) => format!("{stem} ({n}).{ext}"),
+                    None => format!("{stem} ({n})"),
+                }
             };
-            let path = self.download.destination.join(&candidate);
-            if !path_is_taken(&path).await {
-                warn!(
-                    "{:?} already exists; saving download {} as {:?} instead of overwriting it",
-                    final_path, self.download.id, candidate
-                );
-                self.db.update_download_filename(self.download.id, &candidate).await?;
-                self.download.filename = candidate;
-                return Ok(path);
+            let dest = self.download.destination.join(&name);
+            match tokio::fs::symlink_metadata(&dest).await {
+                Ok(_) => continue, // includes directories and dangling symlinks
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            if name != self.download.filename {
+                self.db.update_download_filename(self.download.id, &name).await?;
+                self.download.filename = name;
+            }
+            self.check_assembly_control()?;
+            let result = tokio::task::spawn_blocking(move || staging.persist_noclobber(dest))
+                .await.map_err(std::io::Error::other)?;
+            match result {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    File::open(&self.download.destination).await?.sync_all().await?;
+                    return Ok(());
+                }
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    staging = e.path;
+                }
+                Err(e) => return Err(e.error.into()),
             }
         }
         Err(DlmanError::InvalidOperation(
             "Could not find a free file name; the downloaded data was preserved.".into(),
         ))
     }
+
 
     async fn cleanup_segments(&self) {
         for segment in &self.download.segments {

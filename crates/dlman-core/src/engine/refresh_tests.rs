@@ -869,3 +869,23 @@ async fn start_does_not_send_credentials_from_a_stale_resume_snapshot() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn refreshing_url_never_certifies_uncommitted_full_part() {
+    for unknown in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut download = partial(directory.path()).await;
+        let body = data();
+        download.size = (!unknown).then_some(body.len() as u64);
+        download.segments.truncate(1);
+        download.segments[0].end = if unknown { u64::MAX } else { body.len() as u64 - 1 };
+        let path = directory.path().join(format!("{}_segment_0.part", download.id));
+        tokio::fs::write(path, &body).await.unwrap();
+        let fixture = serve(body, Mode::Range).await;
+        let result = verify_candidate(
+            &client(), download, candidate(fixture.url.clone()), directory.path(), None,
+        ).await.unwrap();
+        assert_eq!(result.segments[0].downloaded, data().len() as u64);
+        assert!(!result.segments[0].complete, "a replacement URL's sample is not validated EOF");
+    }
+}

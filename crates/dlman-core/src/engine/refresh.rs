@@ -441,8 +441,10 @@ pub(crate) async fn verify_candidate(
                 "Partial segment lengths are inconsistent; files were preserved.",
             ));
         }
+        // Compatibility samples cannot establish that the original response reached EOF.
+        segment.complete &= length == segment.downloaded
+            && (segment.is_unknown_size() || length == segment.size());
         segment.downloaded = length;
-        segment.complete = !segment.is_unknown_size() && length == segment.size();
         retained = retained
             .checked_add(length)
             .ok_or_else(|| invalid("Invalid partial segment size."))?;
@@ -555,7 +557,7 @@ pub(crate) async fn verify_candidate(
                     ));
                 }
                 segment.end = total.saturating_sub(1);
-                segment.complete = segment.downloaded == total;
+                segment.complete &= segment.downloaded == total;
             }
             expected_start = segment
                 .end
