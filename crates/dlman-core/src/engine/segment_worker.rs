@@ -271,8 +271,7 @@ impl SegmentWorker {
         file: &mut SegmentFile,
         original: u64,
     ) -> Result<(), DlmanError> {
-        // Reconciliation treats a full-length file as complete. Do not let a
-        // response that failed before validated EOF enter that path.
+        // Keep a known-safe retry boundary when a response fails before validated EOF.
         if !self.segment.is_unknown_size() && self.segment.downloaded == self.segment.size() {
             self.rollback_attempt(file, original).await
         } else {
@@ -350,28 +349,13 @@ impl SegmentWorker {
         }
         
         // Calculate actual byte range to download
-        let start_byte = self.segment.start.checked_add(self.segment.downloaded).ok_or_else(|| invalid("Invalid segment offset."))?;
         let end_byte = self.segment.end;
         let unknown_size = end_byte == u64::MAX;
-        
-        // For unknown size, we don't know if we're done until the stream ends
-        if !unknown_size && start_byte > end_byte {
-            // Already complete
-            self.segment.complete = true;
-            self.db
-                .update_segment_progress(
-                    self.download_id,
-                    self.segment.index,
-                    self.segment.downloaded,
-                    true,
-                )
-                .await?;
-            return Ok(SegmentResult {
-                segment: self.segment.clone(),
-                path: self.temp_file_path.clone(),
-                discovered_size: None,
-            });
-        }
+        // Full on disk but not complete in SQLite: this may be a crash after the last
+        // write and before HTTP body validation. Replay this range, not its neighbours.
+        let replay = !unknown_size && existing_size == self.segment.size();
+        let offset = if replay { 0 } else { self.segment.downloaded };
+        let start_byte = self.segment.start.checked_add(offset).ok_or_else(|| invalid("Invalid segment offset."))?;
         
         // Build HTTP request
         // For unknown size (end = MAX), use open-ended range "bytes=N-"
@@ -520,7 +504,10 @@ impl SegmentWorker {
             let confirmed_etag = strong_etag(verification_etag.as_deref())
                 .zip(strong_etag(response_etag.as_deref()))
                 .is_some_and(|(expected, actual)| expected == actual);
-            if existing_size > 0 && !sampled && !confirmed_etag {
+            // A validated 200 here replaces the entire file; no old bytes will be
+            // retained. A bounded 206 still needs the usual identity/sample checks.
+            let whole_file_replay = replay && status == reqwest::StatusCode::OK;
+            if existing_size > 0 && !sampled && !confirmed_etag && !whole_file_replay {
                 let total = response_total
                     .ok_or_else(|| invalid("Cannot verify the resumed file size."))?;
                 // Release the transfer response before sample requests so verification
@@ -557,6 +544,14 @@ impl SegmentWorker {
             }
             break (response, expected_body);
         };
+        if replay {
+            // Leave the scratch bytes untouched on auth/identity/range failures. Once
+            // validated headers arrive, persist the rewind *before* truncation: a
+            // crash between the two steps still leaves a recoverable incomplete row.
+            self.db.update_segment_progress(self.download_id, self.segment.index, 0, false).await?;
+            self.rollback_attempt(&mut file, 0).await?;
+            rollback_checkpoint = 0;
+        }
         if let Some(total) = discovered_size {
             self.db.record_discovered_size(self.download_id, self.segment.index, total).await?;
             self.expected_total = Some(total);

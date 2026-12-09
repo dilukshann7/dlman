@@ -553,3 +553,74 @@ async fn connection_drops_after_real_progress_do_not_exhaust_the_retry_budget() 
         *fixture.body
     );
 }
+
+#[tokio::test]
+async fn crash_full_part_without_committed_eof_replays_only_ambiguous_data() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = serve(Mode::Continuous).await;
+        let mut task = task(root.path(), &fixture, Mode::Continuous).await;
+        let size = fixture.body.len();
+        let part = task.temp_dir.join(format!("{}_segment_0.part", task.download.id));
+        tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+        let mut retained = fixture.body.as_ref().clone();
+        if !committed { retained[size / 2] ^= 0xff; }
+        tokio::fs::write(&part, retained).await.unwrap();
+        task.download.segments[0].downloaded = size as u64;
+        task.download.segments[0].complete = committed;
+        task.db.update_segment_progress(task.download.id, 0, size as u64, committed).await.unwrap();
+
+        timeout(Duration::from_secs(5), task.run()).await.unwrap().unwrap();
+        let requests = fixture.requests.lock().await;
+        assert_eq!(requests.len(), usize::from(!committed), "length alone must not certify HTTP EOF");
+        if !committed {
+            assert!(requests[0].to_ascii_lowercase().contains(&format!("range: bytes=0-{}", size - 1)));
+        }
+        assert_eq!(tokio::fs::read(root.path().join("output/payload.bin")).await.unwrap(), *fixture.body);
+    }
+}
+
+#[tokio::test]
+async fn crash_full_part_rejected_before_replay_is_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(Mode::Unauthorized).await;
+    let mut task = task(root.path(), &fixture, Mode::Unauthorized).await;
+    let part = task.temp_dir.join(format!("{}_segment_0.part", task.download.id));
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    tokio::fs::write(&part, fixture.body.as_ref()).await.unwrap();
+    let id = task.download.id;
+    let db = task.db.clone();
+    task.download.segments[0].downloaded = 8192;
+    db.update_segment_progress(id, 0, 8192, false).await.unwrap();
+    assert!(matches!(task.run().await, Err(DlmanError::AuthenticationRequired { .. })));
+    assert!(!root.path().join("output/payload.bin").exists());
+    assert_eq!(tokio::fs::read(&part).await.unwrap(), *fixture.body);
+    assert!(!db.load_download(id).await.unwrap().unwrap().segments[0].complete);
+}
+
+#[tokio::test]
+async fn crash_full_part_keeps_completed_neighbour() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(Mode::Continuous).await;
+    let mut task = task(root.path(), &fixture, Mode::Continuous).await;
+    let size = fixture.body.len() as u64;
+    let middle = size / 2;
+    let mut first = Segment::new(0, 0, middle - 1);
+    first.downloaded = first.size();
+    first.complete = true;
+    let mut second = Segment::new(1, middle, size - 1);
+    second.downloaded = second.size();
+    task.download.segments = vec![first, second];
+    task.db.save_transfer(&task.download).await.unwrap();
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    for (index, bytes) in fixture.body.chunks(middle as usize).enumerate() {
+        let path = task.temp_dir.join(format!("{}_segment_{index}.part", task.download.id));
+        tokio::fs::write(path, bytes).await.unwrap();
+    }
+
+    timeout(Duration::from_secs(5), task.run()).await.unwrap().unwrap();
+    let requests = fixture.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].to_ascii_lowercase().contains(&format!("range: bytes={middle}-{}", size - 1)));
+    assert_eq!(tokio::fs::read(root.path().join("output/payload.bin")).await.unwrap(), *fixture.body);
+}
