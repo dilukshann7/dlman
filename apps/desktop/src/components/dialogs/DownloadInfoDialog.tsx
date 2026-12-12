@@ -48,6 +48,7 @@ import { useDownloadRefresh } from "@/stores/download-refresh";
 import { canRefreshDownload } from "../../../../../shared/download-refresh.mjs";
 import { useDownloadStore } from '@/stores/downloads';
 import type { Download } from '@/types';
+import { ChecksumCheck } from '@/components/downloads/ChecksumCheck';
 import { toast } from 'sonner';
 
 interface DownloadInfoDialogProps {
@@ -232,6 +233,14 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
 
   const statusInfo = getStatusInfo();
   const StatusIcon = statusInfo.icon;
+
+  const handleRetry = async () => {
+    try {
+      await invoke('retry_download', { id: download.id });
+    } catch (err) {
+      toast.error(String(err));
+    }
+  };
 
   const handleCopyUrl = async () => {
     try {
@@ -600,6 +609,12 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
               </div>
             </>
           )}
+          {download.status === 'completed' && (
+            <>
+              <Separator />
+              <ChecksumCheck downloadId={download.id} />
+            </>
+          )}
           </div>
         </div>
 
@@ -622,7 +637,7 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
             </>
           )}
           {download.status === 'failed' && (
-            <Button variant="outline" size="sm">
+            <Button variant="outline" size="sm" onClick={handleRetry}>
               <RefreshCw className="h-4 w-4 mr-2" />
               {t('common.retry')}
             </Button>

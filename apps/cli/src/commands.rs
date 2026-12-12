@@ -17,6 +17,8 @@ pub async fn add_download(
     url: &str,
     output: Option<PathBuf>,
     queue: Option<String>,
+    connections: Option<u32>,
+    now: bool,
     format: OutputFormat,
 ) -> Result<()> {
     let destination = output.unwrap_or_else(|| {
@@ -28,7 +30,9 @@ pub async fn add_download(
         None => Uuid::nil(), // Default queue
     };
 
-    let download = core.add_download(url, destination, queue_id, None, None, true).await?;
+    // The CLI process owns its transfers: a download starts only with --now,
+    // and then the command stays until it finishes.
+    let download = core.add_download(url, destination, queue_id, None, None, false).await?;
 
     match format {
         OutputFormat::Json => {
@@ -44,10 +48,84 @@ pub async fn add_download(
             if let Some(size) = download.size {
                 println!("  Size: {}", human_bytes::human_bytes(size as f64));
             }
+            if !now {
+                println!("  Queued. Start it with: dlman resume {}", download.id);
+            }
         }
     }
 
+    if now {
+        run_to_completion(core, download.id, connections, format).await?;
+    }
     Ok(())
+}
+
+/// Start a download and stay until it finishes. Ctrl+C pauses it, so a later
+/// `dlman resume` continues where it stopped.
+pub async fn run_to_completion(
+    core: &DlmanCore,
+    id: Uuid,
+    connections: Option<u32>,
+    format: OutputFormat,
+) -> Result<()> {
+    use dlman_types::CoreEvent;
+    let mut events = core.subscribe();
+    let progress = crate::progress::DownloadProgress::new();
+    let show = !matches!(format, OutputFormat::Json);
+    if show {
+        progress.add_download(&core.get_download(id).await?).await;
+    }
+    core.resume_download_with(id, connections).await?;
+    let status = loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => {
+                    if show {
+                        progress.handle_event(&event).await;
+                    }
+                    if let CoreEvent::DownloadStatusChanged { id: changed, status, error } = event {
+                        if changed == id && !matches!(status, DownloadStatus::Downloading | DownloadStatus::Queued | DownloadStatus::Pending) {
+                            break (status, error);
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Progress was dropped; the record still has the true status.
+                    let download = core.get_download(id).await?;
+                    if !matches!(download.status, DownloadStatus::Downloading | DownloadStatus::Queued | DownloadStatus::Pending) {
+                        break (download.status, download.error);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break (DownloadStatus::Failed, Some("The engine stopped.".into())),
+            },
+            _ = tokio::signal::ctrl_c() => {
+                core.pause_download(id).await?;
+                break (DownloadStatus::Paused, None);
+            }
+        }
+    };
+    if show {
+        progress.clear().await;
+    }
+    match status {
+        (DownloadStatus::Completed, _) => {
+            if show {
+                println!("{} Download complete", style("✓").green().bold());
+            }
+            Ok(())
+        }
+        (DownloadStatus::Paused, _) => {
+            if show {
+                println!("{} Paused. Continue with: dlman resume {id}", style("⏸").yellow());
+            }
+            Ok(())
+        }
+        (status, error) => anyhow::bail!(
+            "Download ended as {:?}: {}",
+            status,
+            error.as_deref().unwrap_or("no details")
+        ),
+    }
 }
 
 pub async fn list_downloads(
@@ -196,11 +274,9 @@ pub async fn pause_download(core: &DlmanCore, id: &str, _format: OutputFormat) -
     Ok(())
 }
 
-pub async fn resume_download(core: &DlmanCore, id: &str, _format: OutputFormat) -> Result<()> {
+pub async fn resume_download(core: &DlmanCore, id: &str, format: OutputFormat) -> Result<()> {
     let uuid = Uuid::parse_str(id)?;
-    core.resume_download(uuid).await?;
-    println!("{} Download resumed", style("✓").green().bold());
-    Ok(())
+    run_to_completion(core, uuid, None, format).await
 }
 
 pub async fn cancel_download(core: &DlmanCore, id: &str, _format: OutputFormat) -> Result<()> {
@@ -286,7 +362,7 @@ pub async fn queue_action(
             let options = QueueOptions {
                 color,
                 max_concurrent,
-                speed_limit,
+                speed_limit: speed_limit.map(Some),
                 ..Default::default()
             };
 

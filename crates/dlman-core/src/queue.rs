@@ -18,6 +18,9 @@ pub struct QueueManager {
     running: Arc<RwLock<HashSet<Uuid>>>,
     /// Event broadcaster
     event_tx: broadcast::Sender<CoreEvent>,
+    /// Serializes queue advancement so concurrent advances cannot overfill the
+    /// global download limit.
+    advancing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl QueueManager {
@@ -37,6 +40,7 @@ impl QueueManager {
             queues: Arc::new(RwLock::new(queue_map)),
             running: Arc::new(RwLock::new(HashSet::new())),
             event_tx,
+            advancing: Arc::default(),
         }
     }
     
@@ -59,16 +63,17 @@ impl QueueManager {
             queue.color = color;
         }
         if let Some(icon) = options.icon {
-            queue.icon = Some(icon);
+            queue.icon = icon;
         }
         if let Some(max_concurrent) = options.max_concurrent {
             queue.max_concurrent = max_concurrent;
         }
         if let Some(speed_limit) = options.speed_limit {
-            queue.speed_limit = Some(speed_limit);
+            // 0 means unlimited, stored as no limit.
+            queue.speed_limit = speed_limit.filter(|limit| *limit > 0);
         }
         if let Some(schedule) = options.schedule {
-            queue.schedule = Some(schedule);
+            queue.schedule = schedule;
         }
         if let Some(post_action) = options.post_action {
             queue.post_action = post_action;
@@ -94,17 +99,18 @@ impl QueueManager {
             queue.color = color;
         }
         if let Some(icon) = options.icon {
-            queue.icon = Some(icon);
+            queue.icon = icon;
         }
         if let Some(max_concurrent) = options.max_concurrent {
             queue.max_concurrent = max_concurrent;
         }
         if let Some(speed_limit) = options.speed_limit {
-            queue.speed_limit = Some(speed_limit);
+            // 0 means unlimited, stored as no limit.
+            queue.speed_limit = speed_limit.filter(|limit| *limit > 0);
         }
         // Note: segment_count is now managed at app settings level, not per-queue
         if let Some(schedule) = options.schedule {
-            queue.schedule = Some(schedule);
+            queue.schedule = schedule;
         }
         if let Some(post_action) = options.post_action {
             queue.post_action = post_action;
@@ -147,38 +153,25 @@ impl QueueManager {
         
         info!("Started queue: {} (max_concurrent: {})", queue.name, queue.max_concurrent);
         
-        // Get all downloads in this queue
+        // Paused and failed downloads rejoin the queue. The queue then starts
+        // its oldest work within the queue and global limits, exactly as it
+        // advances later, so every rejoined download eventually runs.
         let downloads = core.download_manager.db().get_downloads_by_queue(queue_id).await?;
-        
-        // Filter to queued/paused/failed downloads
-        let startable: Vec<_> = downloads
+        let mut requeued = 0;
+        for download in downloads
             .into_iter()
-            .filter(|d| matches!(
-                d.status,
-                DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed
-            ))
-            .collect();
-        
-        info!("Found {} startable downloads in queue", startable.len());
-        
-        // Start up to max_concurrent downloads
-        let mut started = 0;
-        for download in startable {
-            if started >= queue.max_concurrent {
-                break;
-            }
-            
-            info!("Starting download: {}", download.filename);
-            if let Err(e) = core.resume_download(download.id).await {
-                tracing::warn!("Failed to start download {}: {}", download.id, e);
-            } else {
-                started += 1;
-            }
+            .filter(|d| matches!(d.status, DownloadStatus::Paused | DownloadStatus::Failed))
+        {
+            core.download_manager.db().update_download_status(download.id, DownloadStatus::Queued, None).await?;
+            let _ = self.event_tx.send(CoreEvent::DownloadStatusChanged {
+                id: download.id,
+                status: DownloadStatus::Queued,
+                error: None,
+            });
+            requeued += 1;
         }
-        
-        info!("Started {} downloads", started);
-        
-        Ok(())
+        info!("Queue '{}': {} paused or failed downloads rejoined", queue.name, requeued);
+        self.try_start_next_downloads(core, queue_id).await
     }
     
     /// Stop a queue
@@ -212,6 +205,7 @@ impl QueueManager {
         if !self.is_running(queue_id).await {
             return Ok(());
         }
+        let _advancing = self.advancing.lock().await;
         
         // Get queue
         let queue = self.get_queue(queue_id).await
@@ -224,21 +218,24 @@ impl QueueManager {
             .filter(|d| d.status == DownloadStatus::Downloading)
             .count();
         
-        // Calculate how many slots are available
-        let available_slots = (queue.max_concurrent as usize).saturating_sub(active_count);
-        
-        if available_slots == 0 {
-            return Ok(());
-        }
-        
         // Get all queued downloads, sorted by creation time (FIFO)
         let mut queued: Vec<_> = downloads
             .into_iter()
             .filter(|d| d.status == DownloadStatus::Queued)
             .collect();
         queued.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+        // Slots left in this queue, and under the global limit (0 = no limit).
+        let global_limit = core.get_settings().await.max_concurrent_downloads as usize;
+        let global_slots = if global_limit == 0 {
+            usize::MAX
+        } else {
+            global_limit.saturating_sub(core.download_manager.busy_count().await?)
+        };
+        let available_slots = (queue.max_concurrent as usize).saturating_sub(active_count).min(global_slots);
         
         // Start up to available_slots downloads
+        let queued_count = queued.len();
         let mut started = 0;
         for download in queued {
             if started >= available_slots {
@@ -258,8 +255,10 @@ impl QueueManager {
                   started, queue.name, active_count + started, queue.max_concurrent);
         }
         
-        // Check if queue has no more work (all completed/failed, none queued)
-        if started == 0 && active_count == 0 {
+        // Check if queue has no more work (all completed/failed, none queued).
+        // Work held back by the global limit keeps the queue running.
+        let held_back = queued_count > 0 && global_slots == 0;
+        if started == 0 && active_count == 0 && !held_back {
             info!("Queue '{}' has no more downloads to process, marking as completed", queue.name);
             self.stop_queue(queue_id).await?;
         }
@@ -294,5 +293,84 @@ mod update_tests {
         drop(admission);
         core.queue_manager.try_start_next_downloads(core.clone(), queue).await.unwrap();
         assert!(!core.queue_manager.is_running(queue).await);
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn options(json: &str) -> QueueOptions {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn null_clears_a_value_and_absence_keeps_it() {
+        let (events, _) = broadcast::channel(4);
+        let manager = QueueManager::new(Vec::new(), events);
+        let queue = manager
+            .create_queue("Q", options(r#"{"speed_limit":4096,"icon":"star"}"#))
+            .await
+            .unwrap();
+        assert_eq!(queue.speed_limit, Some(4096));
+        let kept = manager.update_queue(queue.id, options(r#"{"name":"R"}"#)).await.unwrap();
+        assert_eq!((kept.speed_limit, kept.icon.as_deref()), (Some(4096), Some("star")));
+        let cleared = manager
+            .update_queue(queue.id, options(r#"{"speed_limit":null,"icon":null,"schedule":null}"#))
+            .await
+            .unwrap();
+        assert_eq!((cleared.speed_limit, cleared.icon), (None, None));
+        assert!(cleared.schedule.is_none());
+        let zero = manager.update_queue(queue.id, options(r#"{"speed_limit":0}"#)).await.unwrap();
+        assert_eq!(zero.speed_limit, None, "0 is unlimited");
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    /// A server that accepts connections and never answers, so started
+    /// downloads stay active for the duration of the test.
+    async fn stalled() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn starting_a_queue_runs_its_oldest_work_within_the_global_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let core = crate::DlmanCore::new(root.path().to_owned()).await.unwrap();
+        core.scheduler.stop().await;
+        let mut settings = core.get_settings().await;
+        settings.max_concurrent_downloads = 1;
+        core.update_settings(settings).await.unwrap();
+        let url = stalled().await;
+        let mut ids = Vec::new();
+        for (age, status) in [(30, DownloadStatus::Paused), (20, DownloadStatus::Queued), (10, DownloadStatus::Failed)] {
+            let mut download = dlman_types::Download::new(format!("{url}{age}"), root.path().join("out"), Uuid::nil());
+            download.status = status;
+            download.created_at = chrono::Utc::now() - chrono::Duration::seconds(age);
+            core.download_manager.db().upsert_download(&download).await.unwrap();
+            ids.push(download.id);
+        }
+        core.queue_manager.start_queue(core.clone(), Uuid::nil()).await.unwrap();
+        let status = |id| {
+            let core = core.clone();
+            async move { core.download_manager.db().load_download(id).await.unwrap().unwrap().status }
+        };
+        assert!(core.download_manager.is_active(ids[0]).await, "the oldest download starts first");
+        assert_eq!(status(ids[1]).await, DownloadStatus::Queued);
+        assert_eq!(status(ids[2]).await, DownloadStatus::Queued, "failed downloads rejoin the queue");
+        assert_eq!(core.download_manager.busy_count().await.unwrap(), 1);
+        assert!(core.queue_manager.is_running(Uuid::nil()).await, "held-back work keeps the queue running");
+        core.download_manager.pause_all().await.unwrap();
     }
 }

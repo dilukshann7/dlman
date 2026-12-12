@@ -242,7 +242,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Prepare checksum-verified YouTube tools
+      # The media tools are downloaded by the app on first use, not bundled.
+      # This step verifies the pinned archives and records the digest of every
+      # extracted executable; the build bakes those digests into the app.
+      - name: Record checksums of the pinned media tools
         run: python tools/fetch-media-tools.py --platform ${{ matrix.media_platform }}
 
       - name: Build Tauri app

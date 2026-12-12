@@ -1,4 +1,5 @@
 //! Public, individual YouTube downloads using pinned bundled executables.
+mod install;
 mod metadata;
 mod process;
 mod tools;
@@ -20,6 +21,7 @@ use uuid::Uuid;
 pub use metadata::parse_preview;
 pub use metadata::parse_web_preview;
 use tools::MediaTools;
+pub use install::InstallProgress;
 
 pub(super) fn media_error(message: &str) -> DlmanError {
     DlmanError::InvalidOperation(message.to_owned())
@@ -76,6 +78,10 @@ pub(crate) struct YoutubeTask {
 pub struct YoutubeService {
     pub(crate) admission: crate::TransferAdmission,
     root: RwLock<Option<PathBuf>>,
+    /// Where tools downloaded on first use are installed.
+    downloads: RwLock<Option<PathBuf>>,
+    install: Mutex<()>,
+    install_cancel: std::sync::Mutex<Option<CancellationToken>>,
     verification: Mutex<verification::VerificationStore>,
     inspections: Mutex<HashMap<Uuid, InspectionEntry>>,
     slots: Semaphore,
@@ -90,6 +96,9 @@ impl Default for YoutubeService {
         Self {
             admission: crate::TransferAdmission::default(),
             root: RwLock::new(None),
+            downloads: RwLock::new(None),
+            install: Mutex::new(()),
+            install_cancel: std::sync::Mutex::new(None),
             verification: Mutex::new(verification::VerificationStore::default()),
             inspections: Mutex::new(HashMap::new()),
             slots: Semaphore::new(2),
@@ -152,10 +161,91 @@ impl YoutubeService {
         *self.root.write().expect("media tools lock") = Some(root);
     }
 
+    /// Where tools downloaded on first use are kept (inside the app's data).
+    pub fn configure_downloads(&self, base: PathBuf) {
+        *self.downloads.write().expect("media tools lock") = Some(base);
+    }
+
     fn tools(&self) -> Result<MediaTools, DlmanError> {
-        let root = self.root.read().map_err(|_| media_error("Media tools unavailable."))?
-            .clone().ok_or_else(|| media_error("Bundled YouTube tools are unavailable. Install a complete DLMan desktop package."))?;
-        MediaTools::load(&root)
+        let bundled = self.root.read().map_err(|_| media_error("Media tools unavailable."))?.clone();
+        if let Some(tools) = bundled.and_then(|root| MediaTools::load(&root).ok()) {
+            return Ok(tools);
+        }
+        let catalog = install::catalog().ok_or_else(|| media_error("Video and audio downloads are unavailable on this platform."))?;
+        let base = self.download_base().map_err(|_| tools::not_installed())?;
+        MediaTools::load_installed(&catalog.install_dir(&base), &catalog)
+    }
+
+    fn download_base(&self) -> Result<PathBuf, DlmanError> {
+        self.downloads
+            .read()
+            .map_err(|_| media_error("Media tools unavailable."))?
+            .clone()
+            .ok_or_else(|| media_error("Media tools unavailable."))
+    }
+
+    /// Whether the tools are ready, and what a download would cost.
+    pub async fn tools_status(self: &Arc<Self>) -> MediaToolsStatus {
+        let service = self.clone();
+        let (ready, bundled) = tokio::task::spawn_blocking(move || {
+            let bundled = service.root.read().ok().and_then(|root| root.clone())
+                .is_some_and(|root| MediaTools::load(&root).is_ok());
+            (bundled || service.tools().is_ok(), bundled)
+        })
+        .await
+        .unwrap_or((false, false));
+        let catalog = install::catalog();
+        MediaToolsStatus {
+            supported: catalog.is_some() || bundled,
+            ready,
+            bundled,
+            installing: self.install.try_lock().is_err(),
+            download_size: catalog.map_or(0, |catalog| catalog.download_size()),
+        }
+    }
+
+    /// Download and install the pinned tools. Only one install runs at a time.
+    pub async fn install_tools(
+        &self,
+        client: &reqwest::Client,
+        progress: &(dyn Fn(InstallProgress) + Send + Sync),
+    ) -> Result<(), DlmanError> {
+        let _admission = self.admission.enter()?;
+        let _installing = self.install.try_lock().map_err(|_| media_error("The media tools are already downloading."))?;
+        let catalog = install::catalog().ok_or_else(|| media_error("Video and audio downloads are unavailable on this platform."))?;
+        let base = self.download_base()?;
+        let cancel = self.shutdown_token().child_token();
+        *self.install_cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cancel.clone());
+        let result = install::install(&catalog, client, &base, progress, &cancel).await;
+        *self.install_cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        result?;
+        // Confirm the new install loads exactly as media jobs will load it.
+        let dir = catalog.install_dir(&base);
+        tokio::task::spawn_blocking(move || MediaTools::load_installed(&dir, &catalog).map(|_| ()))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    pub fn cancel_tools_install(&self) {
+        if let Some(cancel) = self.install_cancel.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            cancel.cancel();
+        }
+    }
+
+    /// Delete downloaded tools. Refused while media work could be using them.
+    pub async fn remove_tools(&self) -> Result<(), DlmanError> {
+        let _installing = self.install.try_lock().map_err(|_| media_error("The media tools are downloading."))?;
+        if !self.tasks.lock().await.is_empty() || !self.inspection_tasks.lock().await.is_empty() {
+            return Err(media_error("Stop video and audio downloads before removing the media tools."));
+        }
+        let base = self.download_base()?;
+        match tokio::fs::remove_dir_all(&base).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        tools::forget_verified();
+        Ok(())
     }
 
     /// Reuse the verified executables and process limits without YouTube session handling.

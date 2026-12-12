@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
+import { toastError } from '@/lib/toast';
 import { 
   Palette, 
   Smile,
@@ -211,54 +212,25 @@ export function QueueDialog({ open, onOpenChange, editQueue }: QueueDialogProps)
       };
 
       if (isEditing && editQueue) {
-        // Update existing queue
-        try {
-          await invoke('update_queue', { 
-            id: editQueue.id, 
-            options: { name, ...options }
-          });
-        } catch (err) {
-          console.error('Backend update failed, updating local state:', err);
-        }
-        updateQueue(editQueue.id, { 
-          name, 
-          color, 
-          icon, 
-          max_concurrent: maxConcurrent, 
-          speed_limit: speedLimitBytes,
-          schedule,
-          post_action,
+        // The backend is the source of truth: publish its result, never a guess.
+        const updated = await invoke<Queue>('update_queue', {
+          id: editQueue.id,
+          options: { name, ...options }
         });
+        updateQueue(editQueue.id, updated);
       } else {
-        // Create new queue
-        try {
-          const queue = await invoke<Queue>('create_queue', { name, options });
-          addQueue(queue);
-        } catch (err) {
-          console.error('Backend create failed, creating local queue:', err);
-          // Create local queue as fallback
-          const localQueue: Queue = {
-            id: crypto.randomUUID(),
-            name,
-            color,
-            icon,
-            max_concurrent: maxConcurrent,
-            speed_limit: speedLimitBytes,
-            schedule,
-            post_action,
-            created_at: new Date().toISOString(),
-          };
-          addQueue(localQueue);
-        }
+        const queue = await invoke<Queue>('create_queue', { name, options });
+        addQueue(queue);
       }
 
       onOpenChange(false);
     } catch (err) {
       console.error('Failed to save queue:', err);
+      toastError(t('queueDialog.saveFailed', { error: String(err) }));
     } finally {
       setIsSaving(false);
     }
-  }, [name, color, icon, maxConcurrent, speedLimit, scheduleEnabled, startTime, stopTime, scheduleDays, postActionType, postActionCommand, isEditing, editQueue, addQueue, updateQueue, onOpenChange]);
+  }, [name, color, icon, maxConcurrent, speedLimit, scheduleEnabled, startTime, stopTime, scheduleDays, postActionType, postActionCommand, isEditing, editQueue, addQueue, updateQueue, onOpenChange, t]);
 
   const handleDelete = useCallback(async () => {
     if (!editQueue) return;

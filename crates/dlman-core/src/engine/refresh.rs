@@ -346,9 +346,12 @@ pub(crate) struct PartialVerification<'a> {
 }
 
 impl PartialVerification<'_> {
+    /// `base` is the file offset of the segment's first byte: zero for a part
+    /// file, the segment start for an in-place file.
     pub async fn verify(
         &self,
         path: &Path,
+        base: u64,
         segment: &Segment,
         total: u64,
         mut etag: Option<String>,
@@ -397,7 +400,10 @@ impl PartialVerification<'_> {
             if strong_etag(actual.as_deref()).is_some() {
                 etag = actual;
             }
-            compare_sample(response, path, local, length).await?;
+            let offset = base
+                .checked_add(local)
+                .ok_or_else(|| invalid("Invalid segment offset."))?;
+            compare_sample(response, path, offset, length).await?;
         }
         Ok(etag)
     }
@@ -415,11 +421,27 @@ pub(crate) async fn verify_candidate(
     }
     // Reconcile files without writing to disk or changing persistent progress.
     let mut retained = 0u64;
-    for segment in &mut download.segments {
+    let in_place = super::scratch::existing_layout(cache_dir, download.id, &download.segments)
+        .await?
+        == Some(super::scratch::Layout::InPlace);
+    if in_place {
+        // Ranges share one file, so only checkpointed progress is retained.
+        let path = super::scratch::in_place_path(cache_dir, download.id);
+        let length = tokio::fs::symlink_metadata(&path).await?.len();
+        for segment in &download.segments {
+            if segment.end < segment.start || segment.is_unknown_size() || segment.end >= length {
+                return Err(invalid("Saved segment boundaries are inconsistent."));
+            }
+            retained = retained
+                .checked_add(segment.downloaded)
+                .ok_or_else(|| invalid("Invalid partial segment size."))?;
+        }
+    }
+    for segment in download.segments.iter_mut().filter(|_| !in_place) {
         if segment.end < segment.start {
             return Err(invalid("Saved segment boundaries are inconsistent."));
         }
-        let path = cache_dir.join(format!("{}_segment_{}.part", download.id, segment.index));
+        let path = super::scratch::part_path(cache_dir, download.id, segment.index);
         let length = match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() => meta.len(),
             Ok(_) => return Err(invalid("A partial segment is not a regular file.")),
@@ -540,8 +562,12 @@ pub(crate) async fn verify_candidate(
         if retained == 0 && supports_range {
             bounded_body(response, 1).await?;
         } else if retained > 0 {
-            let path = cache_dir.join(format!("{}_segment_{}.part", download.id, index));
-            compare_sample(response, &path, local, length).await?;
+            let (path, offset) = if in_place {
+                (super::scratch::in_place_path(cache_dir, download.id), absolute)
+            } else {
+                (super::scratch::part_path(cache_dir, download.id, index), local)
+            };
+            compare_sample(response, &path, offset, length).await?;
         }
     }
     if let Some(total) = total {

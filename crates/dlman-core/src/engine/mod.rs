@@ -9,11 +9,16 @@
 
 mod persistence;
 mod rate_limiter;
+mod budgets;
+pub use budgets::SpeedBudgets;
 mod segment_worker;
 mod segmentation;
 mod download_task;
 mod manager;
 mod retry;
+pub(crate) mod scratch;
+#[cfg(test)]
+mod proxy_tests;
 pub mod refresh;
 mod service_refresh;
 pub use service_refresh::ReleasedRefreshCapture;

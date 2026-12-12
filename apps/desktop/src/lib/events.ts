@@ -435,16 +435,14 @@ async function checkQueueCompletion(queueId: string) {
   
   // Execute the post-action
   try {
+    // The backend runs the queue's saved action, and only once it is finished.
     if (typeof postAction === 'object' && 'run_command' in postAction) {
-      await invoke('execute_post_action', { 
-        action: 'run_command', 
-        command: postAction.run_command 
-      });
+      await invoke('execute_post_action', { queue_id: queueId });
       toast.info(i18n.t('toasts.executedCommand', { name: queue.name }));
     } else if (postAction !== 'notify') {
       // Sleep, shutdown, hibernate
       toast.info(i18n.t('toasts.executingAction', { action: postAction }), { duration: 5000 });
-      await invoke('execute_post_action', { action: postAction });
+      await invoke('execute_post_action', { queue_id: queueId });
     }
   } catch (err) {
     console.error('Failed to execute post-action:', err);

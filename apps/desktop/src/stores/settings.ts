@@ -25,7 +25,7 @@ const getDefaultDownloadPath = (): string => {
 const defaultSettings: Settings = {
   default_download_path: getDefaultDownloadPath(),
   max_concurrent_downloads: 4,
-  default_segments: 4,
+  default_segments: 8,
   global_speed_limit: null,
   theme: "system",
   dev_mode: false,
@@ -53,6 +53,15 @@ const defaultSettings: Settings = {
 };
 
 let settingsUpdates: Promise<void> = Promise.resolve();
+
+/** Fill preferences the saved settings do not contain with their defaults. */
+export function withDefaults(saved: Partial<Settings>): Settings {
+  const settings = { ...defaultSettings } as Settings;
+  for (const [key, value] of Object.entries(saved)) {
+    if (value !== undefined) (settings as unknown as Record<string, unknown>)[key] = value;
+  }
+  return settings;
+}
 
 export const useSettingsStore = create<SettingsState>()(
   (set, get) => ({
@@ -113,7 +122,9 @@ export const useSettingsStore = create<SettingsState>()(
         const backendSettings = await invoke<Settings>('get_settings');
         console.log('[Settings] Loaded from SQLite:', backendSettings);
         console.log('[Settings] default_segments:', backendSettings.default_segments);
-        set({ settings: backendSettings, loaded: true });
+        // Older backends omit newer preferences; keep their defaults instead of
+        // reading them as `undefined`, which disables notifications and updates.
+        set({ settings: withDefaults(backendSettings), loaded: true });
       } catch (err) {
         console.error('[Settings] Failed to load settings from backend:', err);
         set({ loaded: false }); // Keep defaults visible, but never overwrite settings that could not be loaded.

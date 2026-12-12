@@ -19,10 +19,10 @@ cargo install --path apps/cli
 ## Quick Start
 
 ```bash
-# Add a download
-dlman add https://example.com/file.zip
+# Download now, with progress (Ctrl+C pauses; `dlman resume` continues)
+dlman add https://example.com/file.zip --now
 
-# Add and save to specific path
+# Queue a download for later, saved to a specific path
 dlman add https://example.com/file.zip -o ~/Downloads/
 
 # List all downloads
@@ -46,8 +46,11 @@ dlman cancel <id>
 dlman add <URL> [OPTIONS]
   -o, --output <PATH>     Save location (default: current directory)
   -q, --queue <QUEUE_ID>  Add to specific queue
-  -s, --segments <N>      Number of parallel segments
-  -n, --now               Start immediately
+  -s, --segments <N>      Connections for this download, 1-32 (default from settings)
+  -n, --now               Start now and stay until it finishes (Ctrl+C pauses)
+
+Without --now the download is queued, because the CLI process owns its
+transfers and would interrupt anything it started when it exits.
 
 # List downloads with optional filters
 dlman list [OPTIONS]
@@ -60,7 +63,7 @@ dlman info <ID>
 
 # Control downloads
 dlman pause <ID>          # Pause an active download
-dlman resume <ID>         # Resume a paused download
+dlman resume <ID>         # Resume and follow to completion (Ctrl+C pauses)
 dlman cancel <ID>         # Cancel a download
 
 # Delete a download
@@ -193,18 +196,15 @@ Options:
 ### Basic Workflow
 
 ```bash
-# Add a large file download
+# Download a large file with 16 connections; Ctrl+C pauses it
 dlman add https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso \
   -o ~/Downloads/ \
-  --segments 8
+  --segments 16 --now
 
-# Check progress
+# See what is saved
 dlman list
 
-# Pause if needed
-dlman pause abc12345
-
-# Resume later
+# Continue later from where it stopped
 dlman resume abc12345
 ```
 

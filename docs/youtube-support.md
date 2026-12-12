@@ -59,9 +59,39 @@ stage stays in place and the completed file is copied to the new destination.
 Removing an incomplete history entry retains its stage for manual recovery.
 Completed output files are deleted only when explicitly requested.
 
-## Preparing packages
+## Media tools: downloaded on first use
 
-Run from the repository root before a requested desktop package build:
+Installers do not carry yt-dlp, FFmpeg or Deno; together they were most of the
+package size (about 145 MiB of a Windows installer, more on Linux). Video and
+audio features ask for a one-time download instead, from Settings > Media tools
+or from the prompt shown when a media link needs them.
+
+What is downloaded, and how it is checked:
+
+- The build script bakes this target's entry of `tools/media-tools.lock.json`
+  into the executable: versioned URLs, exact archive sizes and SHA-256 digests.
+  The webview can only ask for the install; it never supplies a URL.
+- Downloads use the configured proxy. Each archive must match its pinned size
+  (checked from `Content-Length` before the body is read) and digest before
+  anything is extracted.
+- Extraction writes only the named executables, at most 600 MiB each, into a
+  staging directory inside `<app data>/media-tools/`, which is renamed into
+  place once every tool is ready. Nothing is left behind on failure or cancel.
+- Release builds also bake the digest of every extracted executable (recorded
+  by `tools/fetch-media-tools.py` in CI), and every load verifies the installed
+  files against them. Verification is cached per file by size and modification
+  time, so media requests do not re-hash hundreds of megabytes each time.
+- Installs are keyed by the lock digest. When a release changes only some pins
+  (typically yt-dlp), the unchanged tools are copied from the previous install
+  after re-verification and only the changed archives are downloaded; older
+  installs are then removed.
+
+A package that does bundle the tools under `media-tools/` in its resource
+directory still works: bundled tools are preferred when they verify.
+
+## Preparing release checksums
+
+The release workflow runs, for each target:
 
 ```powershell
 python tools/fetch-media-tools.py --platform windows-x64
@@ -69,25 +99,15 @@ python tools/fetch-media-tools.py --platform windows-x64
 
 Other supported values are `linux-x64`, `macos-x64`, and `macos-arm64`. The script
 does not build or execute tools. It downloads only versioned archives recorded
-in `tools/media-tools.lock.json`, verifies SHA-256, extracts the four executables,
-checks their architectures and sets Unix execute permissions. Resources and
-license notices are copied under the Tauri resource directory. Binary files are
-ignored by Git. The existing release matrix prepares its matching tools before
-building, with media resources required for release jobs.
+in `tools/media-tools.lock.json`, checks their sizes and SHA-256, extracts the
+executables, checks their architectures and writes a manifest of per-file
+digests. The core build checks that manifest against the lock and target triple
+(`DLMAN_MEDIA_TOOLS_REQUIRED=1` makes a mismatch fatal) and embeds the digests.
+Source builds without a manifest verify downloaded tools against the receipt
+written after the pinned archives verified.
 
-The core build script checks the prepared manifest against the pinned source
-lock and target triple, then embeds the extracted executable hashes. At runtime
-DLMan resolves the Tauri resource directory and verifies every tool against those
-embedded hashes. It never trusts a writable runtime checksum manifest. Source
-builds without prepared tools still support ordinary downloads and report a
-YouTube-specific missing-tools error. No runtime installation, Python dependency,
-PATH lookup, tool self-update, external yt-dlp plugins or remote EJS components
-are used.
-
-Tool updates are a reviewed source change: update the versioned URLs and archive
-hashes, refresh license notices, rerun preparation, and package only when asked.
-Signed packaging that modifies executable bytes must regenerate the embedded
-hashes from the final signed tools before compiling the host.
+Tool updates are a reviewed source change: update the versioned URLs, archive
+sizes and hashes, refresh license notices, and package only when asked.
 
 ## Verification boundary
 

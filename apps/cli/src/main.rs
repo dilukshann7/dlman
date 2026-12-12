@@ -6,7 +6,6 @@ mod commands;
 mod verify;
 #[expect(dead_code, reason = "Output helpers are not yet wired into CLI commands.")]
 mod output;
-#[expect(dead_code, reason = "CLI commands do not yet render foreground download progress.")]
 mod progress;
 
 use anyhow::Result;
@@ -73,11 +72,11 @@ enum Commands {
         #[arg(short, long)]
         queue: Option<String>,
 
-        /// Number of segments for parallel download
-        #[arg(short, long)]
+        /// Connections for this download (1-32; default from settings)
+        #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..=32))]
         segments: Option<u32>,
 
-        /// Start download immediately
+        /// Start now and stay until it finishes (Ctrl+C pauses)
         #[arg(short = 'n', long)]
         now: bool,
     },
@@ -265,9 +264,9 @@ async fn run_managed(
             url,
             output,
             queue,
-            segments: _,
-            now: _,
-        } => commands::add_download(&core, &url, output, queue, format).await?,
+            segments,
+            now,
+        } => commands::add_download(&core, &url, output, queue, segments, now, format).await?,
 
         Commands::List { status, queue, all } => {
             commands::list_downloads(&core, status, queue, all, format).await?

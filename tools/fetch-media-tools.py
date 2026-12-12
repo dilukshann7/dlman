@@ -61,6 +61,9 @@ def fetch(entry):
             if total > LIMIT:
                 raise ValueError("Media archive exceeds package limit")
             output.write(chunk)
+    if "size" in entry and total != entry["size"]:
+        temporary.unlink()
+        raise ValueError(f"Media archive size differs from lock: {entry['url']}")
     if digest(temporary) != entry["sha256"]:
         temporary.unlink()
         raise ValueError(f"Media archive checksum mismatch: {entry['url']}")

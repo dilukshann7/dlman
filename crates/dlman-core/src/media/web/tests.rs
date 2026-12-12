@@ -666,7 +666,7 @@ async fn distinct_legacy_binary_video_never_returns_webpage_file_fallback() {
     assert!(result
         .error
         .as_deref()
-        .is_some_and(|error| error.contains("Bundled YouTube tools are unavailable")));
+        .is_some_and(|error| error.contains("Media tools are not installed")));
     server.await.unwrap();
     service.shutdown().await;
 }

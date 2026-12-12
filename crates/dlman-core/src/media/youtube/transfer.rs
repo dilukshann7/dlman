@@ -111,9 +111,15 @@ pub(super) async fn run(
         return Err(media_error("Unsafe YouTube staging directory."));
     }
     let queue = core.queue_manager.get_queue(download.queue_id).await;
-    let limit = download
-        .speed_limit
-        .or_else(|| queue.and_then(|q| q.speed_limit));
+    // yt-dlp is a separate process and cannot share a budget: without its own
+    // limit it gets the stricter of the queue and global limits.
+    let limit = download.speed_limit.or_else(|| {
+        [queue.and_then(|q| q.speed_limit), settings.global_speed_limit]
+            .into_iter()
+            .flatten()
+            .filter(|limit| *limit > 0)
+            .min()
+    });
     let mut args = tools.args(&settings.proxy)?;
     let cookies = session.as_deref().map(CookieFile::create).transpose()?;
     if let Some(cookies) = &cookies {

@@ -1,4 +1,8 @@
 //! A one-second token bucket shared by the workers of a download.
+//!
+//! A limiter may have parents: shared budgets such as a queue's or the global
+//! limit. Every byte is billed to the limiter and to each parent, so a download
+//! never exceeds its own limit, its queue's total or the global total.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -13,6 +17,8 @@ const BYTE: u128 = 1_000_000_000;
 #[derive(Clone)]
 pub struct RateLimiter {
     inner: Arc<Inner>,
+    /// Shared budgets billed after this one; replaceable while workers run.
+    parents: Arc<std::sync::RwLock<Arc<[RateLimiter]>>>,
 }
 
 struct Inner {
@@ -59,7 +65,25 @@ impl RateLimiter {
                 unlimited: AtomicBool::new(rate == 0),
                 changed: Notify::new(),
             }),
+            parents: Arc::new(std::sync::RwLock::new(Arc::new([]))),
         }
+    }
+
+    /// Also bill every byte to these shared budgets.
+    pub fn with_parents(self, parents: Vec<RateLimiter>) -> Self {
+        self.set_parents(parents);
+        self
+    }
+
+    /// Replace the shared budgets; workers use them from their next chunk.
+    pub fn set_parents(&self, parents: Vec<RateLimiter>) {
+        *self.parents.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = parents.into();
+    }
+
+    /// The configured rate in bytes per second; `None` is unlimited.
+    pub async fn limit(&self) -> Option<u64> {
+        let rate = self.inner.state.lock().await.rate;
+        (rate != 0).then_some(rate)
     }
 
     pub fn unlimited() -> Self {
@@ -87,7 +111,15 @@ impl RateLimiter {
     }
 
     /// Account for the entire chunk, even if it is larger than a full bucket.
-    pub async fn acquire(&self, mut bytes: u64) {
+    pub async fn acquire(&self, bytes: u64) {
+        self.acquire_own(bytes).await;
+        let parents = self.parents.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        for parent in parents.iter() {
+            Box::pin(parent.acquire(bytes)).await;
+        }
+    }
+
+    async fn acquire_own(&self, mut bytes: u64) {
         if bytes == 0 || self.inner.unlimited.load(Ordering::Acquire) {
             return;
         }
@@ -139,6 +171,12 @@ impl RateLimiter {
         }
         state.credit -= cost;
         true
+    }
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::unlimited()
     }
 }
 
@@ -253,5 +291,42 @@ mod accounting_tests {
         limiter.set_limit(1).await;
         assert!(limiter.try_acquire(0).await);
         assert!(limiter.try_acquire(1).await);
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::RateLimiter;
+    use tokio::time::{timeout, Duration, Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_parent_caps_the_sum_of_unlimited_children() {
+        let queue = RateLimiter::new(4096);
+        let first = RateLimiter::unlimited().with_parents(vec![queue.clone()]);
+        let second = RateLimiter::unlimited().with_parents(vec![queue.clone()]);
+        let started = Instant::now();
+        // 4096 bytes of initial credit, then 12 KiB more at 4 KiB/s.
+        timeout(Duration::from_secs(4), async {
+            tokio::join!(first.acquire(8192), second.acquire(8192));
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_strictest_limit_in_the_chain_wins() {
+        let global = RateLimiter::new(1_000_000);
+        let download = RateLimiter::new(1024).with_parents(vec![RateLimiter::unlimited(), global]);
+        let started = Instant::now();
+        timeout(Duration::from_secs(4), download.acquire(4096)).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_chains_do_not_wait() {
+        let chain = RateLimiter::unlimited().with_parents(vec![RateLimiter::unlimited(), RateLimiter::unlimited()]);
+        timeout(Duration::from_millis(1), chain.acquire(1 << 30)).await.unwrap();
+        assert_eq!(chain.limit().await, None);
     }
 }

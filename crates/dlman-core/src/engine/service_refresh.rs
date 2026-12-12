@@ -219,7 +219,7 @@ impl DownloadManager {
             let updated = tokio::time::timeout(
                 std::time::Duration::from_secs(90),
                 verify_candidate(
-                    &self.scoped_client,
+                    &self.scoped_client(),
                     download,
                     candidate,
                     &cache_dir,

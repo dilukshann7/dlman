@@ -92,3 +92,28 @@ test('automatic path resolution cannot persist defaults while settings are loadi
   await store.getState().saveToBackend();
   assert.equal(calls.length, 0);
 });
+
+test('loading settings without newer preferences keeps notification and update defaults', async () => {
+  const { store } = await fixture(async (command) => {
+    if (command === 'get_settings') {
+      return { default_download_path: '/tmp', default_segments: 8, theme: 'dark', start_on_boot: false };
+    }
+  });
+  await store.getState().loadFromBackend();
+  const settings = store.getState().settings;
+  assert.equal(settings.default_segments, 8);
+  assert.equal(settings.start_on_boot, false);
+  assert.equal(settings.notify_on_complete, true);
+  assert.equal(settings.notify_on_error, true);
+  assert.equal(settings.auto_check_updates, true);
+  assert.equal(settings.toast_show_info, true);
+});
+
+test('saved preferences override defaults when the backend stores them', async () => {
+  const { store } = await fixture(async (command) => {
+    if (command === 'get_settings') return { notify_on_complete: false, auto_check_updates: false };
+  });
+  await store.getState().loadFromBackend();
+  assert.equal(store.getState().settings.notify_on_complete, false);
+  assert.equal(store.getState().settings.auto_check_updates, false);
+});

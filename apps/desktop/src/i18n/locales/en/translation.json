@@ -51,6 +51,7 @@
     "linksPlaceholder": "Paste URLs here…",
     "noCategory": "No category",
     "noItems": "No items.",
+    "patternHint": "Tip: add numbered ranges like img[001-100].jpg or disk[a-e].iso to generate a series of links.",
     "probeFailed": "Failed to probe",
     "queue": "Queue",
     "reprobe": "Re-probe",
@@ -109,6 +110,13 @@
     "saveChanges": "Save Changes",
     "saving": "Saving...",
     "selectFolderTitle": "Select Download Folder for {{name}}"
+  },
+  "checksum": {
+    "match": "{{algorithm}} matches: the file is intact.",
+    "mismatch": "{{algorithm}} does not match. This file's {{algorithm}} is {{actual}}",
+    "placeholder": "Paste the MD5, SHA-1, SHA-256 or SHA-512 from the download page",
+    "title": "Verify checksum",
+    "verify": "Verify"
   },
   "common": {
     "add": "Add",
@@ -250,6 +258,21 @@
     "paused": "Paused",
     "queued": "Queued"
   },
+  "mediaTools": {
+    "description": "Video and audio downloads (YouTube and media found on web pages) use yt-dlp, FFmpeg and Deno. To keep DLMan small, they are downloaded once instead of being part of the installer. Each file is checked against a checksum built into DLMan.",
+    "downloading": "Downloading {{done}} of {{total}}",
+    "extracting": "Unpacking {{tool}}",
+    "install": "Download media tools ({{size}})",
+    "installed": "Media tools installed",
+    "notInstalled": "Not installed. The one-time download is {{size}}.",
+    "promptBody": "This link needs DLMan's media tools, a one-time {{size}} download.",
+    "promptTitle": "Media tools needed",
+    "ready": "Installed and verified.",
+    "readyBundled": "Included with this package and verified.",
+    "remove": "Remove media tools",
+    "title": "Media tools",
+    "unsupported": "Video and audio downloads are not available on this platform."
+  },
   "menu": {
     "about": "About",
     "clearCompleted": "Clear Completed",
@@ -355,6 +378,7 @@
       "sleep": "Sleep"
     },
     "saveChanges": "Save Changes",
+    "saveFailed": "Could not save the queue: {{error}}",
     "saving": "Saving...",
     "schedule": "Download Schedule",
     "selectAction": "Select action...",
@@ -397,7 +421,7 @@
     "consoleLogLimitsHint": "Limits how many logs of each type are kept in memory.",
     "defaultLocation": "Default Location",
     "defaultPathPlaceholder": "/path/to/downloads",
-    "defaultSegments": "Default segments per download",
+    "defaultSegments": "Connections per download (1-32)",
     "deleteCategory": "Delete category",
     "deleteCategoryConfirm": "Delete category \"{{name}}\"?",
     "developerOptions": "Developer Options",
@@ -418,9 +442,9 @@
     "fontAuto": "Auto (follows language)",
     "fontHint": "The app font. Defaults to the recommended font for your language.",
     "httpProxy": "HTTP Proxy",
-    "httpProxyHint": "Proxy server for HTTP connections",
+    "httpProxyHint": "Proxy server for HTTP connections. SOCKS5 works too: socks5://host:1080 (or socks5h:// to resolve names through the proxy)",
     "httpsProxy": "HTTPS Proxy",
-    "httpsProxyHint": "Proxy server for HTTPS connections (usually the same as HTTP)",
+    "httpsProxyHint": "Proxy server for HTTPS connections (usually the same as HTTP; socks5:// is supported)",
     "inAppToasts": "In-App Toasts",
     "inAppToastsDesc": "Control which toast messages appear in the app",
     "integrationPort": "Integration port",
@@ -532,6 +556,7 @@
       "categories": "Categories",
       "downloads": "Downloads",
       "extensions": "Extensions",
+      "media": "Media tools",
       "notifications": "Notifications",
       "proxy": "Proxy",
       "savedLogins": "Saved Logins"
@@ -640,6 +665,7 @@
     "importDesktopOnly": "Import is only available in the desktop app",
     "imported": "Imported {{n}} download(s)",
     "importFailed": "Failed to import data",
+    "importedSummary": "Imported {{n}} download(s) as queued; skipped {{skipped}}",
     "invalidExportFormat": "Invalid export file format",
     "movedToCategoryN": "Moved {{n}} download(s) to {{category}} category",
     "movedToQueue": "Moved to queue",

@@ -31,6 +31,7 @@ import {
   Languages,
   Type,
   HardDrive,
+  Clapperboard,
 } from 'lucide-react';
 
 import {
@@ -61,6 +62,7 @@ import { useCategoryStore, Category } from '@/stores/categories';
 import { useCredentialsStore } from '@/stores/credentials';
 import { getIconComponent } from '@/lib/categoryIcons';
 import { CategoryDialog } from './CategoryDialog';
+import { MediaToolsPanel } from '@/components/settings/MediaToolsPanel';
 import type { Settings as SettingsType, Theme, ProxySettings, SiteCredential } from '@/types';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
@@ -70,7 +72,7 @@ import { FONTS } from '@/i18n/fonts';
 // Sentinel Select value meaning "no explicit font override — follow the language".
 const FONT_AUTO = 'auto';
 
-type SettingsTab = 'downloads' | 'categories' | 'notifications' | 'appearance' | 'extensions' | 'proxy' | 'saved-logins' | 'advanced';
+type SettingsTab = 'downloads' | 'categories' | 'notifications' | 'appearance' | 'extensions' | 'media' | 'proxy' | 'saved-logins' | 'advanced';
 
 const tabs: { id: SettingsTab; icon: React.ReactNode }[] = [
   { id: 'downloads', icon: <Download className="h-4 w-4" /> },
@@ -78,6 +80,7 @@ const tabs: { id: SettingsTab; icon: React.ReactNode }[] = [
   { id: 'notifications', icon: <Bell className="h-4 w-4" /> },
   { id: 'appearance', icon: <Palette className="h-4 w-4" /> },
   { id: 'extensions', icon: <Layers className="h-4 w-4" /> },
+  { id: 'media', icon: <Clapperboard className="h-4 w-4" /> },
   { id: 'proxy', icon: <Network className="h-4 w-4" /> },
   { id: 'saved-logins', icon: <KeyRound className="h-4 w-4" /> },
   { id: 'advanced', icon: <Gauge className="h-4 w-4" /> },
@@ -341,12 +344,12 @@ export function SettingsDialog() {
                     id="segments"
                     type="number"
                     min={1}
-                    max={16}
+                    max={32}
                     value={localSettings.default_segments}
                     onChange={(e) =>
                       handleChange(
                         'default_segments',
-                        parseInt(e.target.value) || 1
+                        Math.min(32, Math.max(1, parseInt(e.target.value) || 1))
                       )
                     }
                     className="w-24"
@@ -960,6 +963,9 @@ export function SettingsDialog() {
           </div>
         );
 
+      case 'media':
+        return <MediaToolsPanel />;
+
       case 'extensions':
         return (
           <div className="space-y-6">
@@ -1530,6 +1536,7 @@ export function SettingsDialog() {
     notifications: t('settings.tabs.notifications'),
     appearance: t('settings.tabs.appearance'),
     extensions: t('settings.tabs.extensions'),
+    media: t('settings.tabs.media'),
     proxy: t('settings.tabs.proxy'),
     'saved-logins': t('settings.tabs.savedLogins'),
     advanced: t('settings.tabs.advanced'),

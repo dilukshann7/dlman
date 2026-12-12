@@ -1,5 +1,6 @@
 import { useYoutubeInspection } from '@/hooks/useYoutubeInspection';
 import { useWebMediaInspection } from '@/hooks/useWebMediaInspection';
+import { MediaToolsPrompt } from '@/components/settings/MediaToolsPrompt';
 import { webMediaFilename } from '../../../../../shared/web-media.mjs';
 import { webMediaExtensionContext } from '@/lib/web-media-context';
 import { isYoutubeHost, type YoutubeSelection } from '../../../../../shared/youtube.mjs';
@@ -765,6 +766,7 @@ export function NewDownloadDialog() {
               {youtube.loading ? <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{t('youtube.loading', 'Loading video formats…')}</div>
                 : youtube.error ? <div className="space-y-2">
                     <p className="text-sm text-destructive" role="alert">{youtube.error}</p>
+                    <MediaToolsPrompt error={youtube.error} onInstalled={youtube.retry} />
                     <div className="flex flex-wrap gap-2">
                       <Button size="sm" variant="outline" disabled={youtube.verification.waiting} onClick={youtube.retry}>{t('youtube.retry', 'Retry')}</Button>
                       <Button size="sm" variant="outline" disabled={youtube.verification.waiting} onClick={() => { void youtube.verification.verify(); }}>{t('youtube.verify', 'Verify in browser')}</Button>
@@ -787,6 +789,7 @@ export function NewDownloadDialog() {
               <Label className="text-xs font-medium text-muted-foreground">{t('webMedia.quality', 'Video quality')}</Label>
               {webMedia.loading && <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Loader2 className="h-4 w-4 animate-spin" />{t('webMedia.loading', 'Checking for downloadable video…')}</div>}
               {webMedia.error && <p className="text-sm text-destructive" role="alert">{webMedia.error}</p>}
+              <MediaToolsPrompt error={webMedia.error} onInstalled={webMedia.retry} />
               {webMedia.preview && webMedia.selection && (
                 <Select value={webMedia.selection.format_id} onValueChange={webMedia.choose} disabled={webMedia.capture.waiting}>
                   <SelectTrigger><SelectValue placeholder={t('webMedia.selectQuality', 'Select quality')} /></SelectTrigger>

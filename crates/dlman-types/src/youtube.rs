@@ -96,3 +96,19 @@ pub struct YoutubeVerificationSubmission {
     pub url: String,
     pub cookies: Vec<YoutubeSessionCookie>,
 }
+
+/// Readiness of the media tools (yt-dlp, FFmpeg, Deno) used for video and
+/// audio downloads. Installers no longer carry them; they are downloaded once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaToolsStatus {
+    /// This platform has pinned tools.
+    pub supported: bool,
+    /// The tools are present and verified.
+    pub ready: bool,
+    /// The tools came with the app package rather than a download.
+    pub bundled: bool,
+    /// A download is in progress.
+    pub installing: bool,
+    /// Bytes a fresh download transfers.
+    pub download_size: u64,
+}

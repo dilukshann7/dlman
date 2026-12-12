@@ -15,7 +15,7 @@ use uuid::Uuid;
 const DOWNLOAD_COLUMNS: &str = "id, url, final_url, filename, destination, size, downloaded,     status, queue_id, category_id, color, error, speed_limit, created_at, completed_at,     retry_count, etag, last_modified, supports_range, cookies, youtube, source_page_url,     segment_cache_dir, web_media";
 const SEGMENT_COLUMNS: &str =
     "download_id, segment_index, start_byte, end_byte, downloaded_bytes, complete";
-const SETTINGS_COLUMNS: &str = "default_download_path, max_concurrent_downloads,     default_segments, global_speed_limit, theme, dev_mode, minimize_to_tray, start_on_boot,     browser_integration_port, remember_last_path, max_retries, retry_delay_seconds,     proxy_settings, language, font, temp_storage";
+const SETTINGS_COLUMNS: &str = "default_download_path, max_concurrent_downloads,     default_segments, global_speed_limit, theme, dev_mode, minimize_to_tray, start_on_boot,     browser_integration_port, remember_last_path, max_retries, retry_delay_seconds,     proxy_settings, language, font, temp_storage, preferences";
 const CREDENTIAL_COLUMNS: &str =
     "id, domain, protocol, username, password, enabled, created_at, last_used_at, notes";
 
@@ -104,7 +104,8 @@ impl DownloadDatabase {
                 proxy_settings TEXT,
                 language TEXT NOT NULL DEFAULT 'en',
                 font TEXT,
-                temp_storage TEXT
+                temp_storage TEXT,
+                preferences TEXT
             );
             
             CREATE TABLE IF NOT EXISTS site_credentials (
@@ -160,6 +161,12 @@ impl DownloadDatabase {
 
         // Migration: Add temp-storage policy column (JSON; NULL = default "auto")
         sqlx::query("ALTER TABLE settings ADD COLUMN temp_storage TEXT")
+            .execute(pool)
+            .await
+            .ok();
+
+        // Migration: desktop preferences (JSON; NULL = every preference enabled)
+        sqlx::query("ALTER TABLE settings ADD COLUMN preferences TEXT")
             .execute(pool)
             .await
             .ok();
@@ -640,6 +647,36 @@ impl DownloadDatabase {
         Ok(())
     }
     
+    /// Filenames recorded for `destination`, except the excluded download.
+    /// Reads three columns instead of whole records with their segments, so
+    /// adding a download stays fast with a long history.
+    pub async fn filenames_in(
+        &self,
+        destination: &Path,
+        exclude: Option<Uuid>,
+    ) -> Result<std::collections::HashSet<String>, DlmanError> {
+        let rows = sqlx::query("SELECT id, filename, destination FROM downloads")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .filter(|row| Path::new(&row.get::<String, _>("destination")) == destination)
+            .filter(|row| exclude.map_or(true, |id| row.get::<String, _>("id") != id.to_string()))
+            .map(|row| row.get::<String, _>("filename"))
+            .collect())
+    }
+
+    /// Ids of the downloads recorded as downloading, across every queue.
+    pub async fn downloading_ids(&self) -> Result<Vec<Uuid>, DlmanError> {
+        let rows = sqlx::query("SELECT id FROM downloads WHERE status = 'downloading'")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| Uuid::parse_str(&row.get::<String, _>("id")).ok())
+            .collect())
+    }
+
     /// Delete a download and its segments
     pub async fn delete_download(&self, download_id: Uuid) -> Result<(), DlmanError> {
         sqlx::query("DELETE FROM downloads WHERE id = ?")
@@ -753,6 +790,11 @@ impl DownloadDatabase {
                         .unwrap_or_default(),
                     language: row.try_get::<String, _>("language").unwrap_or_else(|_| "en".to_string()),
                     font: row.try_get::<Option<String>, _>("font").unwrap_or(None),
+                    preferences: row.try_get::<Option<String>, _>("preferences")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
                 })
             }
             None => {
@@ -778,14 +820,17 @@ impl DownloadDatabase {
         let temp_storage_json = serde_json::to_string(&settings.temp_storage)
             .unwrap_or_else(|_| "{}".to_string());
 
+        let preferences_json = serde_json::to_string(&settings.preferences)
+            .unwrap_or_else(|_| "{}".to_string());
+
         sqlx::query(
             r#"
             INSERT INTO settings (
                 id, default_download_path, max_concurrent_downloads, default_segments,
                 global_speed_limit, theme, dev_mode, minimize_to_tray, start_on_boot,
                 browser_integration_port, remember_last_path, max_retries, retry_delay_seconds,
-                proxy_settings, language, font, temp_storage
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                proxy_settings, language, font, temp_storage, preferences
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 default_download_path = excluded.default_download_path,
                 max_concurrent_downloads = excluded.max_concurrent_downloads,
@@ -802,7 +847,8 @@ impl DownloadDatabase {
                 proxy_settings = excluded.proxy_settings,
                 language = excluded.language,
                 font = excluded.font,
-                temp_storage = excluded.temp_storage
+                temp_storage = excluded.temp_storage,
+                preferences = excluded.preferences
             "#,
         )
         .bind(settings.default_download_path.to_string_lossy().to_string())
@@ -821,6 +867,7 @@ impl DownloadDatabase {
         .bind(&settings.language)
         .bind(&settings.font)
         .bind(temp_storage_json)
+        .bind(preferences_json)
         .execute(&self.pool)
         .await?;
         

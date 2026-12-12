@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.16.0] - 2026-12-12
+
+### Added
+
+- Media tools (yt-dlp, FFmpeg, Deno) are downloaded once, when first needed, instead of shipping in every installer and update. Settings > Media tools shows their status and offers download and removal, and a media link that needs them offers the download in place. Archives are checked against pinned sizes and SHA-256 digests compiled into DLMan, go through the configured proxy, and updates download only tools whose pins changed.
+- SOCKS5 proxies (`socks5://` and `socks5h://`).
+- Batch import expands numbered link patterns: `img[001-100].jpg`, `part[0-90:10]`, `disk[a-e].iso`.
+- Checksum verification for completed downloads in the download details: paste the MD5, SHA-1, SHA-256 or SHA-512 from the source page.
+- The CLI honors `dlman add --now` and `--segments` (1-32): it starts the download, shows progress and stays until it finishes; Ctrl+C pauses it for a later `dlman resume`.
+
+### Changed
+
+- Faster starts: the first request now opens the transfer itself (`GET` with `Range: bytes=0-`) and its response becomes the first connection, removing a separate probe round trip.
+- Multi-connection downloads write into one preallocated file and finish without an assembly copy, doubling local throughput at 8 connections and keeping 16 connections fast.
+- Connections per download can be set from 1 to 32; new profiles use 8.
+- Media tool verification is cached per file, so inspecting media no longer re-hashes the tools on every request.
+- Adding a download no longer loads the whole history to choose a unique filename.
+
+### Fixed
+
+- Proxy settings now apply to downloads, probes and streaming downloads at startup and when changed, and bypass rules no longer change the process environment. An unusable proxy is rejected when saving.
+- The global speed limit is enforced, and a queue's speed limit caps the queue's total rather than each download separately. Downloads with their own limit keep it, as the download dialog describes.
+- The global maximum of concurrent downloads is enforced across queues, and a finishing download lets other running queues start their next item.
+- Starting a queue runs its oldest downloads first, as automatic advancing does, counts downloads already running, and brings paused and failed downloads back so they run as slots free up instead of being left behind.
+- A queue's speed limit, schedule and icon can be cleared once set.
+- Notification, toast and update-check preferences persist across restarts.
+- Queue edits report save failures instead of silently keeping unsaved changes.
+- A queue's "run command" and power actions run only from the queue's saved settings and only once the queue has finished; the window can no longer request arbitrary commands.
+- Importing an export adds unfinished downloads as queued in their original queue (or the default queue) and skips finished ones, instead of starting everything at once.
+- `dlman add` no longer starts a transfer that the CLI's exit immediately interrupts; `dlman resume` follows the download to completion.
+- The Retry button in the download details works.
+
 ## [1.15.0] - 2026-12-09
 
 ### Added

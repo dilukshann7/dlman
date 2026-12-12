@@ -801,10 +801,33 @@ pub async fn file_exists(path: String) -> Result<bool, String> {
     Ok(path.exists())
 }
 
-/// Execute a post-download action (shutdown, sleep, hibernate, run_command)
-#[tauri::command]
-pub async fn execute_post_action(action: String, command: Option<String>) -> Result<(), String> {
-    match action.as_str() {
+/// Run a finished queue's post-action (shutdown, sleep, hibernate, command).
+///
+/// The webview names only the queue. The action comes from the queue's saved
+/// settings and runs only once all of its downloads have finished, so page
+/// content cannot run arbitrary commands or power actions through this call.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn execute_post_action(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
+    let id = Uuid::parse_str(&queue_id).map_err(|e| e.to_string())?;
+    let Some(action) = state
+        .with_core_async(|core| async move { core.finished_queue_action(id).await })
+        .await?
+    else {
+        return Err("The queue still has unfinished downloads.".to_string());
+    };
+    let (action, command) = match action {
+        dlman_types::PostAction::None => ("none", None),
+        dlman_types::PostAction::Notify => ("notify", None),
+        dlman_types::PostAction::Sleep => ("sleep", None),
+        dlman_types::PostAction::Shutdown => ("shutdown", None),
+        dlman_types::PostAction::Hibernate => ("hibernate", None),
+        dlman_types::PostAction::RunCommand(command) => ("run_command", Some(command)),
+    };
+    run_post_action(action, command)
+}
+
+fn run_post_action(action: &str, command: Option<String>) -> Result<(), String> {
+    match action {
         "none" => Ok(()),
         "notify" => Ok(()), // Handled on frontend via notifications
         "sleep" => {

@@ -129,16 +129,31 @@ Add to queue (or start immediately)
 ```
 Check if resume is possible
     ↓
-Create/open destination file
+Open the transfer: GET with Range: bytes=0- (falls back to HEAD on 416/405/…)
+    ↓  the response's headers give size, ranges and validators;
+    ↓  its body becomes the first range, so no separate probe round trip
+Plan ranges from the size and the connection count (1-32)
     ↓
-Calculate segments based on file size
+Preallocate one {id}.part scratch file (sparse on NTFS, fallocate on Linux,
+APFS on macOS; other filesystems use one part file per range)
     ↓
-Spawn segment download tasks
+Spawn range workers; each writes at its own offset; idle workers split
+the largest remaining range (see dynamic-segmentation.md)
     ↓
-Merge segments on completion
+Publish: the in-place file is hard-linked into place (no assembly copy);
+legacy part files are assembled with copy_file_range where available
     ↓
-Verify file (optional checksum)
+Verify file (optional checksum, from the download details)
 ```
+
+### Bandwidth limits
+```
+download limit (override)  →  applies alone
+no override                →  billed to the queue budget and the global budget
+```
+Queue and global limits are shared token buckets, so they cap the total of all
+the downloads they cover. yt-dlp, a separate process, gets the stricter of
+its queue and global limit.
 
 ### 3. Segment Download
 ```

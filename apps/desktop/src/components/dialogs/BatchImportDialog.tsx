@@ -46,6 +46,7 @@ import { useBatchImportPrefsStore } from '@/stores/batch-import';
 
 import { getPendingClipboardUrls, getPendingDropUrls } from '@/lib/events';
 import { parseUrls } from '@/lib/utils';
+import { expandUrlPatterns } from '@/lib/url-patterns';
 import { getCategoryDownloadPath, getDefaultBasePath } from '@/lib/download-path';
 import { cn, formatBytes } from '@/lib/utils';
 import type { Download as DownloadType, LinkInfo } from '@/types';
@@ -137,7 +138,7 @@ export function BatchImportDialog() {
   const [createQueueOpen, setCreateQueueOpen] = useState(false);
   const [createCategoryOpen, setCreateCategoryOpen] = useState(false);
 
-  const parsedUrls = useMemo(() => uniqueKeepOrder(parseUrls(rawLinks)), [rawLinks]);
+  const parsedUrls = useMemo(() => uniqueKeepOrder(parseUrls(expandUrlPatterns(rawLinks))), [rawLinks]);
 
   const visibleItems = useMemo(() => {
     if (!hideHtmlPages) return items;
@@ -613,6 +614,7 @@ export function BatchImportDialog() {
 
               <div className="text-sm text-muted-foreground">
                 {t('batchImport.foundUrls', { n: parsedUrls.length })}
+                <span className="block text-xs">{t('batchImport.patternHint')}</span>
               </div>
 
               <DialogFooter className="shrink-0">

@@ -55,13 +55,14 @@ impl DownloadTask {
     }
 
     fn spawn_range(
-        &self,
+        &mut self,
         segment: Segment,
         stop: &CancellationToken,
         active: &mut HashMap<u32, ActiveWorker>,
         tasks: &mut JoinSet<(u32, Result<crate::engine::SegmentResult, DlmanError>)>,
     ) {
         let index = segment.index;
+        let (start, fresh) = (segment.start, segment.downloaded == 0 && !segment.complete);
         let (commands, receiver) = mpsc::channel(1);
         let (snapshot, updates) = watch::channel(WorkerSnapshot {
             segment: segment.clone(),
@@ -89,6 +90,17 @@ impl DownloadTask {
             super::super::refresh::expects_html(&self.download.filename),
         )
         .with_control(receiver, snapshot, stop.clone());
+        let worker = if self.layout == crate::engine::scratch::Layout::InPlace {
+            worker.in_place(&self.temp_dir)
+        } else {
+            worker
+        };
+        // Only a fresh range at byte zero can continue the probe response.
+        let opening = if index == 0 && start == 0 && fresh { self.opening.take() } else { None };
+        let worker = match opening {
+            Some((response, end)) => worker.with_opening(response, end),
+            None => worker,
+        };
         active.insert(
             index,
             ActiveWorker {

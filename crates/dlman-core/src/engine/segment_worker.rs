@@ -7,6 +7,7 @@ use crate::engine::rate_limiter::RateLimiter;
 use crate::engine::persistence::DownloadDatabase;
 use crate::error::DlmanError;
 use super::refresh::{invalid, parse_content_range, send_scoped, strong_etag, validate_response_for_file};
+use super::scratch::{in_place_path, part_path, Layout};
 use super::segmentation::{split_tail, SplitCommand, WorkerSnapshot};
 use dlman_types::{CoreEvent, Segment};
 use futures::StreamExt;
@@ -53,6 +54,7 @@ pub struct SegmentWorker {
     segment: Segment,
     url: String,
     temp_file_path: PathBuf,
+    layout: Layout,
     client: Client,
     rate_limiter: RateLimiter,
     db: DownloadDatabase,
@@ -72,6 +74,8 @@ pub struct SegmentWorker {
     snapshot: Option<watch::Sender<WorkerSnapshot>>,
     stop: CancellationToken,
     ready: bool,
+    /// An open response for `bytes=0-` and the last byte it requested.
+    opening: Option<(reqwest::Response, u64)>,
 }
 
 impl SegmentWorker {
@@ -89,16 +93,14 @@ impl SegmentWorker {
         cancelled: Arc<AtomicBool>,
         downloaded_bytes: Arc<AtomicU64>,
     ) -> Self {
-        let temp_file_path = temp_dir.join(format!(
-            "{}_segment_{}.part",
-            download_id, segment.index
-        ));
+        let temp_file_path = part_path(&temp_dir, download_id, segment.index);
         
         Self {
             download_id,
             segment,
             url,
             temp_file_path,
+            layout: Layout::Parts,
             client,
             rate_limiter,
             db,
@@ -116,6 +118,7 @@ impl SegmentWorker {
             snapshot: None,
             stop: CancellationToken::new(),
             ready: false,
+            opening: None,
         }
     }
     
@@ -135,16 +138,14 @@ impl SegmentWorker {
         credentials: Option<(String, String)>,
         cookies: Option<String>,
     ) -> Self {
-        let temp_file_path = temp_dir.join(format!(
-            "{}_segment_{}.part",
-            download_id, segment.index
-        ));
+        let temp_file_path = part_path(&temp_dir, download_id, segment.index);
         
         Self {
             download_id,
             segment,
             url,
             temp_file_path,
+            layout: Layout::Parts,
             client,
             rate_limiter,
             db,
@@ -162,6 +163,7 @@ impl SegmentWorker {
             snapshot: None,
             stop: CancellationToken::new(),
             ready: false,
+            opening: None,
         }
     }
     
@@ -171,6 +173,28 @@ impl SegmentWorker {
         self.referrer = referrer;
         self.allow_html = allow_html;
         self
+    }
+
+    /// Write into the job's shared in-place file at this range's offset.
+    pub(crate) fn in_place(mut self, temp_dir: &std::path::Path) -> Self {
+        self.layout = Layout::InPlace;
+        self.temp_file_path = in_place_path(temp_dir, self.download_id);
+        self
+    }
+
+    /// Continue the coordinator's probe response instead of opening a request.
+    /// It is used only while this range starts at byte zero with no data.
+    pub(crate) fn with_opening(mut self, response: reqwest::Response, requested_end: u64) -> Self {
+        self.opening = Some((response, requested_end));
+        self
+    }
+
+    /// File offset of this range's first byte.
+    fn base(&self) -> u64 {
+        match self.layout {
+            Layout::Parts => 0,
+            Layout::InPlace => self.segment.start,
+        }
     }
 
     pub(super) fn with_control(
@@ -257,8 +281,11 @@ impl SegmentWorker {
     async fn rollback_attempt(&mut self, file: &mut SegmentFile, original: u64) -> Result<(), DlmanError> {
         // Drain before truncating so rejected bytes cannot be flushed back later.
         file.flush().await?;
-        file.get_mut().set_len(original).await?;
-        file.seek(std::io::SeekFrom::Start(original)).await?;
+        if self.layout == Layout::Parts {
+            file.get_mut().set_len(original).await?;
+        }
+        // In place, rejected bytes stay inside this range and are overwritten.
+        file.seek(std::io::SeekFrom::Start(self.base() + original)).await?;
         self.downloaded_bytes.fetch_sub(self.segment.downloaded - original, Ordering::AcqRel);
         self.segment.downloaded = original;
         self.checkpoint(file).await?;
@@ -309,33 +336,49 @@ impl SegmentWorker {
             });
         }
         
-        // Open or create temp file
-        let mut file = OpenOptions::new()
-            .create(true)
+        // Open or create temp file. The coordinator creates an in-place file
+        // at its final length; a missing one means the partial data is gone.
+        let mut file = match OpenOptions::new()
+            .create(self.layout == Layout::Parts)
             .write(true)
             .read(true)
             .open(&self.temp_file_path)
-            .await?;
-        
+            .await
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(invalid("Required partial download data is missing."));
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         // Check existing file size for resume
         // For unknown size segments, we always resume from whatever we have
-        let existing_size = file.metadata().await?.len();
+        let file_length = file.metadata().await?.len();
+        let existing_size = match self.layout {
+            Layout::Parts => file_length,
+            // Neighbouring ranges share the file, so only checkpointed progress
+            // is known to belong to this range.
+            Layout::InPlace => {
+                if self.segment.is_unknown_size() || file_length <= self.segment.end {
+                    return Err(invalid("In-place download file is shorter than its ranges; data was preserved."));
+                }
+                self.segment.downloaded
+            }
+        };
         if existing_size < self.segment.downloaded || (!self.segment.is_unknown_size() && existing_size > self.segment.size()) {
             return Err(invalid("Partial segment length is inconsistent; file was preserved."));
         }
         if existing_size > self.segment.downloaded {
             self.downloaded_bytes.fetch_add(existing_size - self.segment.downloaded, Ordering::AcqRel);
         }
+        self.segment.downloaded = existing_size;
+        file.seek(std::io::SeekFrom::Start(self.base() + existing_size)).await?;
         if existing_size > 0 {
-            // For unknown size, always resume; for known size, only if within bounds
-            if self.segment.is_unknown_size() || existing_size <= self.segment.size() {
-                self.segment.downloaded = existing_size;
-                file.seek(std::io::SeekFrom::Start(existing_size)).await?;
-                info!(
-                    "Resuming segment {} from byte {}",
-                    self.segment.index, existing_size
-                );
-            }
+            info!(
+                "Resuming segment {} from byte {}",
+                self.segment.index, existing_size
+            );
         }
         let mut file = buffered_segment_file(file);
         // Reconciliation is normally done by the coordinator, but standalone
@@ -348,8 +391,13 @@ impl SegmentWorker {
             return Err(error);
         }
         
+        // A fresh first range continues the probe response, saving a round trip.
+        let mut opening = self
+            .opening
+            .take()
+            .filter(|_| self.segment.start == 0 && existing_size == 0);
         // Calculate actual byte range to download
-        let end_byte = self.segment.end;
+        let end_byte = opening.as_ref().map_or(self.segment.end, |(_, end)| *end);
         let unknown_size = end_byte == u64::MAX;
         // Full on disk but not complete in SQLite: this may be a crash after the last
         // write and before HTTP body validation. Replay this range, not its neighbours.
@@ -370,7 +418,9 @@ impl SegmentWorker {
         let mut verified_total = None;
         let mut sampled = false;
         let (response, expected_body) = loop {
-            let response = {
+            let response = if let Some((response, _)) = opening.take() {
+                response
+            } else {
                 let request = send_scoped(
                     &self.client,
                     reqwest::Method::GET,
@@ -525,7 +575,7 @@ impl SegmentWorker {
                     .or_else(|| strong_etag(response_etag.as_deref()))
                     .map(str::to_owned);
                 let verification =
-                    context.verify(&self.temp_file_path, &self.segment, total, sample_etag);
+                    context.verify(&self.temp_file_path, self.base(), &self.segment, total, sample_etag);
                 tokio::pin!(verification);
                 verification_etag = loop {
                     tokio::select! {

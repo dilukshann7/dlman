@@ -10,6 +10,7 @@
           "version": "2026.08.19",
           "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp.exe",
           "sha256": "66674953fe251b89f4d08c5f0e35e0728679bd67ab3d7d05c0562af101dd3e7a",
+          "size": 17840399,
           "archive": "raw",
           "outputs": {
             "yt-dlp.exe": "yt-dlp.exe"
@@ -20,6 +21,7 @@
           "version": "v2.9.7",
           "url": "https://github.com/denoland/deno/releases/download/v2.9.7/deno-x86_64-pc-windows-msvc.zip",
           "sha256": "a0c3101b4158d1dfb7d6a78a7bf0f3de80c96bb423c152beec8beb22786f2238",
+          "size": 42630221,
           "archive": "zip",
           "outputs": {
             "deno.exe": "deno.exe"
@@ -30,6 +32,7 @@
           "version": "autobuild-2026-11-27-22-48",
           "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-27-22-48/ffmpeg-N-129341-gfdc95bc577-win64-gpl.zip",
           "sha256": "b6d00acf09c013d61088dab40bb87745dbb3a1dcbcc6081fdea5673a4a4eb87b",
+          "size": 205574548,
           "archive": "zip",
           "outputs": {
             "ffmpeg.exe": "ffmpeg.exe",
@@ -46,6 +49,7 @@
           "version": "2026.08.19",
           "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp_linux",
           "sha256": "58162f9bfdc27458ea47bfcb311cf47028f17d8154a8bf7d689861d46399230a",
+          "size": 40446224,
           "archive": "raw",
           "outputs": {
             "yt-dlp_linux": "yt-dlp"
@@ -56,6 +60,7 @@
           "version": "2.9.7",
           "url": "https://github.com/denoland/deno/releases/download/v2.9.7/deno-x86_64-unknown-linux-gnu.zip",
           "sha256": "c6527f24f4b16031d3ae4fa9f658d5f11534c8d84ce7dc8502420280919c3490",
+          "size": 41596794,
           "archive": "zip",
           "outputs": {
             "deno": "deno"
@@ -66,6 +71,7 @@
           "version": "N-129341-gfdc95bc577",
           "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-27-22-48/ffmpeg-N-129341-gfdc95bc577-linux64-gpl.tar.xz",
           "sha256": "e7d02aa7fa2ccee12c60ceaca4d971e1687e892c1bb720229c0449cf4c06a1a9",
+          "size": 64731096,
           "archive": "tar.xz",
           "outputs": {
             "ffmpeg": "ffmpeg",
@@ -82,6 +88,7 @@
           "version": "2026.08.19",
           "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp_macos",
           "sha256": "0f192b7ec147ab6288885d6351d9ab67367640029b4377576ef46dd79cf7b202",
+          "size": 37146048,
           "archive": "raw",
           "outputs": {
             "yt-dlp_macos": "yt-dlp"
@@ -92,6 +99,7 @@
           "version": "2.9.7",
           "url": "https://github.com/denoland/deno/releases/download/v2.9.7/deno-x86_64-apple-darwin.zip",
           "sha256": "95daaff11c116a52ad54785e7914c8e9c9cdcaba793c5ed929c74ca2d8e6259a",
+          "size": 42295422,
           "archive": "zip",
           "outputs": {
             "deno": "deno"
@@ -102,6 +110,7 @@
           "version": "9.0.2",
           "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip?download=1",
           "sha256": "7c6b4125b191cbf773832dc51f424cf2b6bb7da43007d1e066f95909e47cacd4",
+          "size": 33816391,
           "archive": "zip",
           "outputs": {
             "ffmpeg": "ffmpeg"
@@ -112,6 +121,7 @@
           "version": "9.0.2",
           "url": "https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffprobe.zip?download=1",
           "sha256": "2322438ed2f6319a691291b247d09c69dcaa3a982460d1f269a7e1af335cfdfd",
+          "size": 33719233,
           "archive": "zip",
           "outputs": {
             "ffprobe": "ffprobe"
@@ -127,6 +137,7 @@
           "version": "2026.08.19",
           "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp_macos",
           "sha256": "0f192b7ec147ab6288885d6351d9ab67367640029b4377576ef46dd79cf7b202",
+          "size": 37146048,
           "archive": "raw",
           "outputs": {
             "yt-dlp_macos": "yt-dlp"
@@ -137,6 +148,7 @@
           "version": "2.9.7",
           "url": "https://github.com/denoland/deno/releases/download/v2.9.7/deno-aarch64-apple-darwin.zip",
           "sha256": "5cd46d6268f6f78f5d88bdc7159d20bd44cdaa4b3303474839f87ec6fe7ae25c",
+          "size": 38469316,
           "archive": "zip",
           "outputs": {
             "deno": "deno"
@@ -147,6 +159,7 @@
           "version": "9.0.2",
           "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip?download=1",
           "sha256": "c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924",
+          "size": 28395699,
           "archive": "zip",
           "outputs": {
             "ffmpeg": "ffmpeg"
@@ -157,6 +170,7 @@
           "version": "9.0.2",
           "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip?download=1",
           "sha256": "fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6",
+          "size": 28317701,
           "archive": "zip",
           "outputs": {
             "ffprobe": "ffprobe"

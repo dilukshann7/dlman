@@ -12,13 +12,9 @@ dlman-types = { workspace = true }
 # Async runtime
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["io"] }
-tokio-stream = "0.1"
 
 # HTTP client
 reqwest = { workspace = true }
-
-# Rate limiting
-governor = "0.6"
 
 # Serialization
 serde = { workspace = true }
@@ -29,7 +25,6 @@ sqlx = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
@@ -40,16 +35,21 @@ chrono = { workspace = true }
 url = { workspace = true }
 urlencoding = "2.1"
 futures = { workspace = true }
-parking_lot = { workspace = true }
-directories = { workspace = true }
 # Cross-platform free-space detection (used by the `auto` temp-storage policy)
 fs2 = "0.4"
 async-trait = "0.1"
 sha2 = "0.10"
+# Checksums published next to downloads are often MD5 or SHA-1
+sha1 = "0.10"
+md-5 = "0.10"
 tempfile = "3.24"
 
 # XML parsing (for DASH MPD)
 quick-xml = "0.36"
+
+# Media tool archives, downloaded on first use (deflate only)
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
@@ -59,7 +59,12 @@ serde_json = { workspace = true }
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Ioctl", "Win32_System_IO"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux FFmpeg builds ship as .tar.xz
+[target.'cfg(target_os = "linux")'.dependencies]
+tar = "0.4"
+xz2 = "0.1"

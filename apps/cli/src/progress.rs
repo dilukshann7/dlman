@@ -97,13 +97,6 @@ impl DownloadProgress {
         }
     }
 
-    /// Remove a progress bar
-    pub async fn remove(&self, id: Uuid) {
-        if let Some(pb) = self.bars.write().await.remove(&id) {
-            pb.finish_and_clear();
-        }
-    }
-
     /// Clear all progress bars
     pub async fn clear(&self) {
         for pb in self.bars.write().await.drain() {

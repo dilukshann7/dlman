@@ -25,9 +25,8 @@ pub struct DownloadManager {
     pub(super) active_tasks: Arc<RwLock<HashMap<Uuid, DownloadTaskHandle>>>,
     pub(super) operation: Mutex<()>,
     pub(super) refresh: Arc<Mutex<Option<super::refresh::RefreshSession>>>,
-    pub(super) scoped_client: Client,
-    /// HTTP client
-    client: Client,
+    /// HTTP clients, rebuilt when the proxy settings change.
+    clients: std::sync::RwLock<Clients>,
     /// Database
     pub(super) db: DownloadDatabase,
     /// DLMan's per-user data directory (system disk). Used to resolve the
@@ -39,6 +38,8 @@ pub struct DownloadManager {
     temp_storage: Arc<RwLock<TempStorageSettings>>,
     /// Event broadcaster
     pub(super) event_tx: broadcast::Sender<CoreEvent>,
+    /// Shared global and per-queue bandwidth budgets.
+    pub budgets: Arc<super::SpeedBudgets>,
 }
 
 /// Handle to a running download task
@@ -55,6 +56,12 @@ pub(super) struct DownloadTaskHandle {
 }
 
 /// Build an HTTP client with optional proxy settings
+/// The manager's HTTP clients, swapped together when the proxy changes.
+struct Clients {
+    probe: Client,
+    transfer: Client,
+}
+
 pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Client, DlmanError> {
     build_client(proxy_settings, true)
 }
@@ -67,6 +74,12 @@ pub(super) fn http_client_builder(
         .user_agent(crate::USER_AGENT)
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
+}
+
+/// The transfer client used by benchmarks, matching the manager's own.
+#[cfg(test)]
+pub(crate) fn transfer_client_for_tests() -> Client {
+    build_client(None, false).expect("transfer client")
 }
 
 fn build_client(proxy_settings: Option<&ProxySettings>, redirects: bool) -> Result<Client, DlmanError> {
@@ -82,11 +95,14 @@ fn build_client(proxy_settings: Option<&ProxySettings>, redirects: bool) -> Resu
                 builder = builder.no_proxy();
             }
             "manual" => {
-                // Manual proxy configuration
+                // Manual proxy configuration. Bypass rules apply to this
+                // client only, never to the process environment.
+                let bypass = || proxy.no_proxy.as_deref().and_then(reqwest::NoProxy::from_string);
                 if let Some(ref http_proxy) = proxy.http_proxy {
                     if !http_proxy.is_empty() {
                         let mut proxy_builder = reqwest::Proxy::http(http_proxy)
-                            .map_err(|e| DlmanError::Unknown(format!("Invalid HTTP proxy: {}", e)))?;
+                            .map_err(|e| DlmanError::Unknown(format!("Invalid HTTP proxy: {}", e)))?
+                            .no_proxy(bypass());
                         
                         // Add authentication if provided
                         if let (Some(ref user), Some(ref pass)) = (&proxy.username, &proxy.password) {
@@ -102,7 +118,8 @@ fn build_client(proxy_settings: Option<&ProxySettings>, redirects: bool) -> Resu
                 if let Some(ref https_proxy) = proxy.https_proxy {
                     if !https_proxy.is_empty() {
                         let mut proxy_builder = reqwest::Proxy::https(https_proxy)
-                            .map_err(|e| DlmanError::Unknown(format!("Invalid HTTPS proxy: {}", e)))?;
+                            .map_err(|e| DlmanError::Unknown(format!("Invalid HTTPS proxy: {}", e)))?
+                            .no_proxy(bypass());
                         
                         if let (Some(ref user), Some(ref pass)) = (&proxy.username, &proxy.password) {
                             if !user.is_empty() {
@@ -111,13 +128,6 @@ fn build_client(proxy_settings: Option<&ProxySettings>, redirects: bool) -> Resu
                         }
                         
                         builder = builder.proxy(proxy_builder);
-                    }
-                }
-                
-                // Set no_proxy if configured
-                if let Some(ref no_proxy) = proxy.no_proxy {
-                    if !no_proxy.is_empty() {
-                        std::env::set_var("NO_PROXY", no_proxy);
                     }
                 }
             }
@@ -158,14 +168,17 @@ impl DownloadManager {
         Ok(Self {
             admission: crate::TransferAdmission::default(),
             active_tasks: Arc::new(RwLock::new(HashMap::new())),
-            client,
-            scoped_client: build_client(proxy_settings, false)?,
+            clients: std::sync::RwLock::new(Clients {
+                probe: client,
+                transfer: build_client(proxy_settings, false)?,
+            }),
             operation: Mutex::new(()),
             refresh: Arc::new(Mutex::new(None)),
             db,
             data_dir,
             temp_storage: Arc::new(RwLock::new(TempStorageSettings::default())),
             event_tx,
+            budgets: Arc::default(),
         })
     }
 
@@ -183,8 +196,8 @@ impl DownloadManager {
         // Legacy jobs did not persist their cache location. Find existing parts
         // before applying today's storage policy.
         for directory in candidate_cache_dirs(&policy, &download.destination, &self.data_dir) {
-            for segment in &download.segments {
-                if tokio::fs::try_exists(directory.join(format!("{}_segment_{}.part", download.id, segment.index))).await.unwrap_or(false) {
+            for path in super::scratch::scratch_files(&directory, download.id, &download.segments) {
+                if tokio::fs::try_exists(path).await.unwrap_or(false) {
                     return directory;
                 }
             }
@@ -193,11 +206,31 @@ impl DownloadManager {
         resolve_segment_cache_dir(&policy, &download.destination, &self.data_dir, download.size)
     }
     
-    /// Update the HTTP client with new proxy settings
-    pub fn update_proxy(&mut self, proxy_settings: Option<&ProxySettings>) -> Result<(), DlmanError> {
-        self.client = build_http_client(proxy_settings)?;
-        self.scoped_client = build_client(proxy_settings, false)?;
+    /// Apply new proxy settings. Downloads started afterwards use them; running
+    /// transfers keep the connections they have.
+    pub fn update_proxy(&self, proxy_settings: Option<&ProxySettings>) -> Result<(), DlmanError> {
+        let clients = Clients {
+            probe: build_http_client(proxy_settings)?,
+            transfer: build_client(proxy_settings, false)?,
+        };
+        *self.clients.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = clients;
         Ok(())
+    }
+
+    /// A redirect-following client with the user's proxy settings, for
+    /// pipelines outside the segmented engine (HLS manifests and segments).
+    pub fn http_client(&self) -> Client {
+        self.client()
+    }
+
+    /// The client that follows redirects itself, for metadata probes.
+    fn client(&self) -> Client {
+        self.clients.read().unwrap_or_else(|poisoned| poisoned.into_inner()).probe.clone()
+    }
+
+    /// The transfer client; `send_scoped` follows redirects with origin checks.
+    pub(super) fn scoped_client(&self) -> Client {
+        self.clients.read().unwrap_or_else(|poisoned| poisoned.into_inner()).transfer.clone()
     }
     
     /// Get the database reference
@@ -212,7 +245,7 @@ impl DownloadManager {
         info!("Probing URL: {}", url);
         
         // Try HEAD first
-        let response = self.client.head(url.as_str()).send().await?;
+        let response = self.client().head(url.as_str()).send().await?;
         
         // Check for authentication required
         let status = response.status();
@@ -259,7 +292,7 @@ impl DownloadManager {
         // This is needed for GitHub releases and similar CDNs
         if size.is_none() {
             info!("HEAD didn't return Content-Length, trying partial GET...");
-            match self.client
+            match self.client()
                 .get(&final_url)
                 .header(reqwest::header::RANGE, "bytes=0-0")
                 .send()
@@ -386,18 +419,11 @@ impl DownloadManager {
         info!("Starting download {}: {} (segments: {}, speed_limit: {:?}, max_retries: {})", 
               id, download.filename, segment_count, speed_limit, max_retries);
         
-        // Create a per-download rate limiter with the effective speed limit
-        // This ensures each download respects its own limit independently
-        let download_rate_limiter = match speed_limit {
-            Some(limit) if limit > 0 => {
-                info!("Setting rate limiter to {} bytes/sec", limit);
-                RateLimiter::new(limit)
-            },
-            _ => {
-                info!("No speed limit - using unlimited rate limiter");
-                RateLimiter::unlimited()
-            }
-        };
+        // A download's own limit applies alone; without one, its bytes are
+        // billed to the shared queue and global budgets (see SpeedBudgets).
+        let own_limit = download.speed_limit.and(speed_limit);
+        let download_rate_limiter = RateLimiter::new(own_limit.unwrap_or(0))
+            .with_parents(self.budgets.parents(download.queue_id, download.speed_limit).await);
         
         // Clone the rate limiter so we can keep a reference for dynamic updates
         let rate_limiter_for_handle = download_rate_limiter.clone();
@@ -419,7 +445,7 @@ impl DownloadManager {
         let task = DownloadTask::new_with_credentials(
             download,
             temp_dir,
-            self.scoped_client.clone(),
+            self.scoped_client(),
             download_rate_limiter,
             self.db.clone(),
             self.event_tx.clone(),
@@ -429,8 +455,10 @@ impl DownloadManager {
             max_retries,
             retry_delay_secs,
             credentials,
-        );
-        
+        )
+        .with_in_place_writes(true)
+        .with_streaming_probe(true);
+
         // Spawn task with cleanup
         let failure_db = self.db.clone();
         let failure_tx = self.event_tx.clone();
@@ -634,11 +662,7 @@ impl DownloadManager {
                 if !cache_dirs.contains(saved) { cache_dirs.push(saved.clone()); }
             }
             for cache_dir in &cache_dirs {
-                for segment in &download.segments {
-                    let temp_path = cache_dir.join(format!(
-                        "{}_segment_{}.part",
-                        id, segment.index
-                    ));
+                for temp_path in super::scratch::scratch_files(cache_dir, id, &download.segments) {
                     if temp_path.exists() {
                         let _ = tokio::fs::remove_file(&temp_path).await;
                     }
@@ -671,10 +695,12 @@ impl DownloadManager {
         self.db.update_download_speed_limit(id, speed_limit).await?;
         
         // Update rate limiter if download is active
+        let queue = self.db.load_download(id).await?.map(|download| download.queue_id);
         let tasks = self.active_tasks.read().await;
-        if let Some(handle) = tasks.get(&id) {
-            let limit = effective_limit.unwrap_or(u64::MAX);
-            handle.rate_limiter.set_limit(limit).await;
+        if let (Some(handle), Some(queue)) = (tasks.get(&id), queue) {
+            // An override applies alone; otherwise the queue budget governs.
+            handle.rate_limiter.set_limit(speed_limit.and(effective_limit).unwrap_or(0)).await;
+            handle.rate_limiter.set_parents(self.budgets.parents(queue, speed_limit).await);
             info!("Updated speed limit for active download {} to {:?} (effective: {:?})", id, speed_limit, effective_limit);
         }
         
@@ -714,7 +740,7 @@ impl DownloadManager {
             // Use download's stored speed limit and default settings
             // Queue resolution should be done at API layer
             let settings = self.db.load_settings().await?;
-            self.resume(download.id, download.speed_limit, settings.default_segments,
+            self.resume(download.id, download.speed_limit, settings.connections_per_download(),
                 settings.max_retries, settings.retry_delay_seconds, None).await?;
         }
         
@@ -726,6 +752,14 @@ impl DownloadManager {
         self.active_tasks.read().await.len()
     }
     
+    /// Downloads using a transfer slot: those recorded as downloading plus
+    /// HTTP tasks that have started but not yet recorded their status.
+    pub async fn busy_count(&self) -> Result<usize, DlmanError> {
+        let mut busy: std::collections::HashSet<Uuid> = self.db.downloading_ids().await?.into_iter().collect();
+        busy.extend(self.active_tasks.read().await.keys().copied());
+        Ok(busy.len())
+    }
+
     /// Check if a download is active
     pub async fn is_active(&self, id: Uuid) -> bool {
         self.active_tasks.read().await.contains_key(&id)

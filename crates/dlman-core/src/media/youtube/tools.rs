@@ -20,32 +20,80 @@ pub(super) struct MediaTools {
     deno: PathBuf,
 }
 
+/// The platform key used by the media tool lock for this build.
+pub(super) fn platform() -> Option<&'static str> {
+    if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+        Some("windows-x64")
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        Some("linux-x64")
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
+        Some("macos-x64")
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        Some("macos-arm64")
+    } else {
+        None
+    }
+}
+
+/// Per-file digests from the release's prepared manifest, if this build has one.
+fn baked_files() -> Option<serde_json::Map<String, Value>> {
+    let lock: Value = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/youtube-tools.json"))).ok()?;
+    if lock["platform"].as_str() != platform() {
+        return None;
+    }
+    lock["files"].as_object().filter(|files| !files.is_empty()).cloned()
+}
+
+fn exe(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.into() }
+}
+
+/// Files verified in this process, by path, with the size and modification
+/// time they had then. Hashing every executable (hundreds of megabytes) on
+/// each media request would add seconds to every inspection.
+fn verified() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, String)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Forget cached verifications, for example after removing the tools.
+pub(super) fn forget_verified() {
+    verified().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+}
+
 impl MediaTools {
+    /// Load tools shipped with the app, verified against the release manifest.
     pub fn load(root: &Path) -> Result<Self, DlmanError> {
-        let platform = if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
-            "windows-x64"
-        } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-            "linux-x64"
-        } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
-            "macos-x64"
-        } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-            "macos-arm64"
-        } else {
+        if platform().is_none() {
             return Err(media_error("YouTube is unavailable on this architecture."));
+        }
+        let files = baked_files().ok_or_else(tool_error)?;
+        let expected = files.iter().map(|(name, digest)| (name.clone(), digest.as_str().unwrap_or_default().to_owned()));
+        Self::verify(root, expected.collect())
+    }
+
+    /// Load tools downloaded on first use. Release builds check them against
+    /// the digests baked into the executable; other builds use the receipt
+    /// written after the pinned archives verified.
+    pub fn load_installed(dir: &Path, catalog: &super::install::Catalog) -> Result<Self, DlmanError> {
+        let receipt = super::install::read_receipt(dir).ok_or_else(not_installed)?;
+        if receipt.lock_sha256 != catalog.lock_sha256 || platform() != Some(catalog.platform.as_str()) {
+            return Err(not_installed());
+        }
+        let expected = match baked_files() {
+            Some(files) => files.into_iter().map(|(name, digest)| (name, digest.as_str().unwrap_or_default().to_owned())).collect(),
+            None => receipt.files,
         };
-        let lock: Value = serde_json::from_str(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/youtube-tools.json"
-        )))
-        .map_err(|_| media_error("Invalid bundled media tool manifest."))?;
-        if lock["platform"].as_str() != Some(platform) {
+        Self::verify(dir, expected).map_err(|_| not_installed())
+    }
+
+    fn verify(root: &Path, files: std::collections::BTreeMap<String, String>) -> Result<Self, DlmanError> {
+        let required = ["yt-dlp", "ffmpeg", "ffprobe", "deno"].map(exe);
+        if !root.is_absolute() || !required.iter().all(|name| files.contains_key(name)) {
             return Err(tool_error());
         }
-        let files = lock["files"].as_object().ok_or_else(tool_error)?;
-        if !root.is_absolute() || files.len() != 4 {
-            return Err(tool_error());
-        }
-        for (name, expected) in files {
+        for (name, expected) in &files {
             let path = root.join(name);
             let info = std::fs::symlink_metadata(&path).map_err(|_| tool_error())?;
             if !info.is_file() || info.file_type().is_symlink() {
@@ -58,9 +106,18 @@ impl MediaTools {
                     return Err(tool_error());
                 }
             }
+            let stamp = (info.len(), info.modified().map_err(|_| tool_error())?);
+            let cached = verified()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&path)
+                .is_some_and(|(len, modified, digest)| (*len, *modified) == stamp && digest == expected);
+            if cached {
+                continue;
+            }
             let mut input = std::fs::File::open(&path).map_err(|_| tool_error())?;
             let mut digest = Sha256::new();
-            let mut buffer = [0u8; 65536];
+            let mut buffer = vec![0u8; 1 << 20];
             loop {
                 let n = input.read(&mut buffer).map_err(|_| tool_error())?;
                 if n == 0 {
@@ -68,22 +125,19 @@ impl MediaTools {
                 }
                 digest.update(&buffer[..n]);
             }
-            if expected.as_str() != Some(format!("{:x}", digest.finalize()).as_str()) {
+            if *expected != format!("{:x}", digest.finalize()) {
                 return Err(tool_error());
             }
+            verified()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(path, (stamp.0, stamp.1, expected.clone()));
         }
-        let exe = |name: &str| {
-            root.join(if cfg!(windows) {
-                format!("{name}.exe")
-            } else {
-                name.into()
-            })
-        };
         Ok(Self {
             root: root.to_path_buf(),
-            yt_dlp: exe("yt-dlp"),
-            ffprobe: exe("ffprobe"),
-            deno: exe("deno"),
+            yt_dlp: root.join(exe("yt-dlp")),
+            ffprobe: root.join(exe("ffprobe")),
+            deno: root.join(exe("deno")),
         })
     }
 
@@ -198,7 +252,14 @@ impl MediaTools {
 }
 
 fn tool_error() -> DlmanError {
-    media_error("Bundled YouTube tools are missing or failed verification. Reinstall a complete DLMan package.")
+    media_error("The media tools are missing or failed verification. Download them again in Settings > Media tools.")
+}
+
+/// The stable prefix lets the interface offer the one-time download.
+const NOT_INSTALLED: &str = "Media tools are not installed.";
+
+pub(super) fn not_installed() -> DlmanError {
+    media_error(&format!("{NOT_INSTALLED} Download them once in Settings > Media tools to use video and audio downloads."))
 }
 
 pub(super) fn process_failure(stderr: &[u8], fallback: &str) -> DlmanError {

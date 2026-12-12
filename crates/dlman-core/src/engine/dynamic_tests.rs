@@ -109,6 +109,8 @@ async fn serve(size: usize, mode: Mode) -> Fixture {
                         let (start, end) = value.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
                         (start.parse::<u64>().unwrap(), if end.is_empty() { body.len() as u64 - 1 } else { end.parse().unwrap() })
                     }).unwrap_or((0, body.len() as u64 - 1));
+                    // A streaming probe opens `bytes=0-`; the first range continues it.
+                    let open_ended = range.is_some_and(|value| value.ends_with('-'));
                     ranges.lock().await.push((start, end));
                     if mode == Mode::StalledHeaders {
                         std::future::pending::<()>().await;
@@ -147,7 +149,7 @@ async fn serve(size: usize, mode: Mode) -> Fixture {
                         // before invalid extra framing arrives in a later chunk.
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         let _ = socket.write_all(&[255]).await;
-                    } else if gated && start == 0 && end == initial_end {
+                    } else if gated && start == 0 && (end == initial_end || open_ended) {
                         let prefix = 65536.min(payload.len());
                         if socket.write_all(&payload[..prefix]).await.is_err() { return; }
                         release.notified().await;
@@ -824,4 +826,275 @@ async fn publication_optional_second_volume_preserves_part_and_bytes() {
     assert_eq!(tokio::fs::read(&output).await.unwrap(), b"abc");
     task.cleanup_segments().await;
     assert!(!partial.exists());
+}
+
+/// Whether this platform's temporary directory supports in-place files.
+async fn in_place_supported(root: &Path) -> bool {
+    let probe = root.join("in-place-probe.part");
+    let supported = super::super::scratch::create_in_place(probe.clone(), 4 * MIN_SPLIT_SIZE)
+        .await
+        .unwrap();
+    let _ = tokio::fs::remove_file(probe).await;
+    supported
+}
+
+fn scratch_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn in_place_transfer_publishes_exact_bytes_from_one_scratch_file() {
+    let root = tempfile::tempdir().unwrap();
+    if !in_place_supported(root.path()).await {
+        return;
+    }
+    let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, Mode::GatedDonor).await;
+    let download = download(root.path(), &fixture.url);
+    let id = download.id;
+    let output = download.destination.join(&download.filename);
+    let (task, _) = make_task(root.path(), download, 2).await;
+    let task = task.with_in_place_writes(true);
+    let cache = task.temp_dir.clone();
+    let db = task.db.clone();
+    let work = tokio::spawn(task.run());
+    timeout(Duration::from_secs(10), fixture.helper.notified()).await.unwrap();
+    // While ranges are live, every worker writes into the one in-place file.
+    assert_eq!(scratch_names(&cache), vec![format!("{id}.part")]);
+    assert_eq!(
+        std::fs::metadata(cache.join(format!("{id}.part"))).unwrap().len(),
+        fixture.body.len() as u64
+    );
+    fixture.release.notify_one();
+    timeout(Duration::from_secs(10), work).await.unwrap().unwrap().unwrap();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), *fixture.body);
+    assert!(scratch_names(&cache).is_empty(), "scratch must be removed after publication");
+    let saved = db.load_download(id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DownloadStatus::Completed);
+    validate_map(&saved.segments, saved.size, true).unwrap();
+}
+
+#[tokio::test]
+async fn in_place_pause_after_split_resumes_to_exact_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    if !in_place_supported(root.path()).await {
+        return;
+    }
+    let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, Mode::GatedDonor).await;
+    let download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    let id = download.id;
+    let (task, _) = make_task(root.path(), download, 2).await;
+    let task = task.with_in_place_writes(true);
+    let cache = task.temp_dir.clone();
+    let paused = task.paused();
+    let db = task.db.clone();
+    let work = tokio::spawn(task.run());
+    timeout(Duration::from_secs(10), fixture.helper.notified()).await.unwrap();
+    paused.store(true, Ordering::Release);
+    timeout(Duration::from_secs(10), work).await.unwrap().unwrap().unwrap();
+    assert!(!output.exists());
+    assert_eq!(scratch_names(&cache), vec![format!("{id}.part")]);
+    let saved = db.load_download(id).await.unwrap().unwrap();
+    assert!(saved.segments.len() > 2);
+    validate_map(&saved.segments, saved.size, false).unwrap();
+    fixture.release.notify_one();
+    let (task, _) = make_task(root.path(), saved, 3).await;
+    timeout(Duration::from_secs(10), task.with_in_place_writes(true).run())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tokio::fs::read(output).await.unwrap(), *fixture.body);
+    assert!(scratch_names(&cache).is_empty());
+}
+
+#[tokio::test]
+async fn in_place_resume_rewrites_bytes_beyond_the_saved_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    if !in_place_supported(root.path()).await {
+        return;
+    }
+    let size = 8 * MIN_SPLIT_SIZE;
+    let fixture = serve(size as usize, Mode::Normal).await;
+    let mut download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    download.size = Some(size);
+    download.supports_range = true;
+    download.etag = Some("\"stable\"".into());
+    download.status = DownloadStatus::Paused;
+    let mut first = Segment::new(0, 0, size / 2 - 1);
+    first.downloaded = MIN_SPLIT_SIZE;
+    download.segments = vec![first, Segment::new(1, size / 2, size - 1)];
+    let (task, _) = make_task(root.path(), download.clone(), 2).await;
+    task.db.save_transfer(&download).await.unwrap();
+    // A crash left synced bytes up to the checkpoint and garbage after it.
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    let mut scratch = vec![0xA5u8; size as usize];
+    scratch[..MIN_SPLIT_SIZE as usize].copy_from_slice(&fixture.body[..MIN_SPLIT_SIZE as usize]);
+    tokio::fs::write(task.temp_dir.join(format!("{}.part", download.id)), &scratch).await.unwrap();
+    timeout(Duration::from_secs(10), task.with_in_place_writes(true).run())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tokio::fs::read(output).await.unwrap(), *fixture.body);
+    let ranges = fixture.ranges.lock().await.clone();
+    assert!(
+        ranges.contains(&(MIN_SPLIT_SIZE, size / 2 - 1)),
+        "the saved prefix must not be requested again: {ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_part_files_keep_their_layout_when_in_place_is_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let size = 8 * MIN_SPLIT_SIZE;
+    let fixture = serve(size as usize, Mode::Normal).await;
+    let mut download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    download.size = Some(size);
+    download.supports_range = true;
+    download.etag = Some("\"stable\"".into());
+    download.status = DownloadStatus::Paused;
+    let mut first = Segment::new(0, 0, size / 2 - 1);
+    first.downloaded = MIN_SPLIT_SIZE;
+    download.segments = vec![first, Segment::new(1, size / 2, size - 1)];
+    let (task, _) = make_task(root.path(), download.clone(), 2).await;
+    task.db.save_transfer(&download).await.unwrap();
+    tokio::fs::create_dir_all(&task.temp_dir).await.unwrap();
+    let part = task.temp_dir.join(format!("{}_segment_0.part", download.id));
+    tokio::fs::write(&part, &fixture.body[..MIN_SPLIT_SIZE as usize]).await.unwrap();
+    let cache = task.temp_dir.clone();
+    timeout(Duration::from_secs(10), task.with_in_place_writes(true).run())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tokio::fs::read(output).await.unwrap(), *fixture.body);
+    assert!(scratch_names(&cache).is_empty());
+}
+
+
+async fn streaming_task(
+    root: &Path,
+    download: Download,
+    connections: u32,
+) -> (DownloadTask, broadcast::Receiver<CoreEvent>) {
+    let (task, events) = make_task(root, download, connections).await;
+    (task.with_streaming_probe(true).with_in_place_writes(true), events)
+}
+
+#[tokio::test]
+async fn streaming_probe_becomes_the_first_range() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, Mode::Normal).await;
+    let download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    let (task, _) = streaming_task(root.path(), download, 4).await;
+    timeout(Duration::from_secs(10), task.run()).await.unwrap().unwrap();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), *fixture.body);
+    let ranges = fixture.ranges.lock().await.clone();
+    let last = fixture.body.len() as u64 - 1;
+    assert_eq!(ranges[0], (0, last), "the probe must request the open range");
+    assert_eq!(
+        ranges.iter().filter(|(start, _)| *start == 0).count(),
+        1,
+        "byte zero must be requested once: {ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_probe_response_can_be_split_while_it_streams() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, Mode::GatedDonor).await;
+    let download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    let (task, _) = streaming_task(root.path(), download, 2).await;
+    let work = tokio::spawn(task.run());
+    timeout(Duration::from_secs(10), fixture.helper.notified()).await.unwrap();
+    fixture.release.notify_one();
+    timeout(Duration::from_secs(10), work).await.unwrap().unwrap().unwrap();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), *fixture.body);
+    assert!(fixture.max_active.load(Ordering::Acquire) <= 2);
+}
+
+#[tokio::test]
+async fn streaming_probe_without_ranges_downloads_one_stream() {
+    for mode in [Mode::NoRanges, Mode::UnknownSize] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = serve(3 * MIN_SPLIT_SIZE as usize + 11, mode).await;
+        let download = download(root.path(), &fixture.url);
+        let output = download.destination.join(&download.filename);
+        let (task, _) = streaming_task(root.path(), download, 4).await;
+        timeout(Duration::from_secs(10), task.run()).await.unwrap().unwrap();
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), *fixture.body);
+        assert_eq!(fixture.ranges.lock().await.len(), 1, "one GET serves the whole body");
+    }
+}
+
+#[tokio::test]
+async fn pause_interrupts_a_streaming_probe_waiting_for_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(65536, Mode::StalledHeaders).await;
+    let download = download(root.path(), &fixture.url);
+    let id = download.id;
+    let (task, _) = streaming_task(root.path(), download, 2).await;
+    let paused = task.paused();
+    let db = task.db.clone();
+    let work = tokio::spawn(task.run());
+    timeout(Duration::from_secs(10), async {
+        while fixture.ranges.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    paused.store(true, Ordering::Release);
+    timeout(Duration::from_secs(5), work).await.unwrap().unwrap().unwrap();
+    assert_eq!(db.load_download(id).await.unwrap().unwrap().status, DownloadStatus::Paused);
+}
+
+#[tokio::test]
+async fn streaming_probe_falls_back_to_head_for_an_empty_file() {
+    // An empty file cannot satisfy `bytes=0-`: servers answer 416.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let n = socket.read(&mut buffer).await.unwrap();
+                        if n == 0 { return; }
+                        bytes.extend_from_slice(&buffer[..n]);
+                    }
+                    let request = String::from_utf8(bytes).unwrap();
+                    let line = request.lines().next().unwrap().to_owned();
+                    let ranged = request.to_ascii_lowercase().contains("\r\nrange:");
+                    requests.lock().await.push(format!("{line} ranged={ranged}"));
+                    let response = if ranged {
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        })
+    };
+    let root = tempfile::tempdir().unwrap();
+    let download = download(root.path(), &format!("http://{address}/empty"));
+    let output = download.destination.join(&download.filename);
+    let (task, _) = streaming_task(root.path(), download, 4).await;
+    timeout(Duration::from_secs(10), task.run()).await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(tokio::fs::read(&output).await.unwrap(), Vec::<u8>::new());
+    let requests = requests.lock().await.clone();
+    assert!(requests[0].starts_with("GET ") && requests[0].ends_with("ranged=true"), "{requests:?}");
+    assert!(requests.iter().any(|r| r.starts_with("HEAD ")), "{requests:?}");
 }

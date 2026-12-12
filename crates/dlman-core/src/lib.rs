@@ -19,6 +19,7 @@ pub use admission::TransferAdmission;
 mod error;
 pub mod filename;
 pub mod media;
+pub mod checksum;
 mod queue;
 mod scheduler;
 mod storage;
@@ -99,6 +100,7 @@ impl DlmanCore {
         let download_manager = Arc::new(DownloadManager::new(data_dir.clone(), event_tx.clone()).await?);
         let youtube = Arc::new(media::youtube::YoutubeService::with_admission(download_manager.admission.clone()));
         if let Some(root) = media_tools { youtube.configure(root); }
+        youtube.configure_downloads(data_dir.join("media-tools"));
         let web_media = Arc::new(media::web::WebMediaService::new(youtube.clone()));
         
         // Load settings from SQLite database (single source of truth)
@@ -108,6 +110,10 @@ impl DlmanCore {
         // Apply the temp-storage policy to the manager so downloads write their
         // scratch files to the user's chosen location (see TempStorageSettings).
         download_manager.set_temp_storage(settings.temp_storage.clone()).await;
+        // A saved proxy that no longer parses must not keep the app from opening.
+        if let Err(error) = download_manager.update_proxy(Some(&settings.proxy)) {
+            tracing::warn!(%error, "Ignoring invalid proxy settings");
+        }
         
         // Restore downloads from database (resets Downloading → Paused for crash recovery)
         let downloads = download_manager.restore_downloads().await?;
@@ -115,6 +121,10 @@ impl DlmanCore {
         
         // Initialize queue manager
         let queues = storage.load_queues().await?;
+        download_manager.budgets.set_global(settings.global_speed_limit).await;
+        for queue in &queues {
+            download_manager.budgets.set_queue(queue.id, queue.speed_limit).await;
+        }
         let queue_manager = Arc::new(QueueManager::new(queues, event_tx.clone()));
         
         // Initialize scheduler
@@ -194,6 +204,14 @@ impl DlmanCore {
                                 if let Err(e) = core.queue_manager.try_start_next_downloads(core.clone(), queue_id).await {
                                     tracing::warn!("Failed to auto-advance queue {}: {}", queue_id, e);
                                 }
+                                // The freed slot may be the global one other queues wait for.
+                                for queue in core.queue_manager.get_all_queues().await {
+                                    if queue.id != queue_id && core.queue_manager.is_running(queue.id).await {
+                                        if let Err(e) = core.queue_manager.try_start_next_downloads(core.clone(), queue.id).await {
+                                            tracing::warn!("Failed to auto-advance queue {}: {}", queue.id, e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -225,13 +243,8 @@ impl DlmanCore {
         db: &DownloadDatabase,
         exclude: Option<Uuid>,
     ) -> String {
-        // Get all existing downloads in this destination
-        let existing_downloads = db.load_all_downloads().await.unwrap_or_default();
-        let existing_filenames: std::collections::HashSet<String> = existing_downloads
-            .into_iter()
-            .filter(|d| d.destination == *destination && Some(d.id) != exclude)
-            .map(|d| d.filename)
-            .collect();
+        // Names already claimed by other downloads in this destination
+        let existing_filenames = db.filenames_in(destination, exclude).await.unwrap_or_default();
 
         let full_path = destination.join(filename);
         if !full_path.exists() && !existing_filenames.contains(filename) {
@@ -434,6 +447,12 @@ impl DlmanCore {
     
     /// Resume a download
     pub async fn resume_download(&self, id: Uuid) -> Result<(), DlmanError> {
+        self.resume_download_with(id, None).await
+    }
+
+    /// Resume a download, optionally overriding the connection count for this
+    /// run (clamped to the supported range).
+    pub async fn resume_download_with(&self, id: Uuid, connections: Option<u32>) -> Result<(), DlmanError> {
         let download = self.get_download(id).await?;
         if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
             return self.start_youtube(id).await;
@@ -467,7 +486,9 @@ impl DlmanCore {
             .or_else(|| queue.as_ref().and_then(|q| q.speed_limit));
 
         let settings = self.settings.read().await;
-        let segment_count = settings.default_segments;
+        let segment_count = connections
+            .map(|count| count.clamp(1, dlman_types::MAX_CONNECTIONS_PER_DOWNLOAD))
+            .unwrap_or_else(|| settings.connections_per_download());
         let max_retries = settings.max_retries;
         let retry_delay_secs = settings.retry_delay_seconds;
         drop(settings);
@@ -582,7 +603,7 @@ impl DlmanCore {
         // Immediately start the download instead of relying on queue logic
         let settings = self.settings.read().await;
         let effective_limit = download.speed_limit;
-        let segment_count = settings.default_segments;
+        let segment_count = settings.connections_per_download();
         let max_retries = settings.max_retries;
         let retry_delay = settings.retry_delay_seconds;
         drop(settings);
@@ -630,7 +651,7 @@ impl DlmanCore {
     ) -> Result<(), DlmanError> {
         // Get download to find its queue
         let download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) {
+        if download.youtube.is_some() || download.web_media.is_some() {
             let active = download.status == DownloadStatus::Downloading;
             if active { self.stop_youtube(id, DownloadStatus::Paused).await?; }
             let mut download = self.get_download(id).await?;
@@ -680,12 +701,14 @@ impl DlmanCore {
     pub async fn create_queue(&self, name: &str, options: QueueOptions) -> Result<Queue, DlmanError> {
         let queue = self.queue_manager.create_queue(name, options).await?;
         self.storage.save_queue(&queue).await?;
+        self.download_manager.budgets.set_queue(queue.id, queue.speed_limit).await;
         Ok(queue)
     }
     
     /// Update a queue
     pub async fn update_queue(&self, id: Uuid, options: QueueOptions) -> Result<Queue, DlmanError> {
         let queue = self.queue_manager.update_queue(id, options).await?;
+        self.download_manager.budgets.set_queue(id, queue.speed_limit).await;
         for download in self.get_all_downloads().await? {
             if download.queue_id == id && (download.youtube.is_some() || download.web_media.is_some()) && download.speed_limit.is_none()
                 && download.status == DownloadStatus::Downloading {
@@ -721,6 +744,54 @@ impl DlmanCore {
         Ok(queue)
     }
     
+    /// The queue's stored post-action, once every one of its downloads has
+    /// finished (completed or failed). `None` while work remains.
+    ///
+    /// The action is read from saved configuration so a caller can only trigger
+    /// what the user configured, and only when the queue is really done.
+    pub async fn finished_queue_action(&self, id: Uuid) -> Result<Option<dlman_types::PostAction>, DlmanError> {
+        let queue = self.queue_manager.get_queue(id).await.ok_or(DlmanError::NotFound(id))?;
+        let downloads = self.download_manager.db().get_downloads_by_queue(id).await?;
+        let finished = !downloads.is_empty()
+            && downloads.iter().all(|d| matches!(d.status, DownloadStatus::Completed | DownloadStatus::Failed));
+        Ok(finished.then_some(queue.post_action))
+    }
+
+    /// Compare a completed download with a published checksum (MD5, SHA-1,
+    /// SHA-256 or SHA-512, chosen by the digest's length).
+    pub async fn verify_download_checksum(&self, id: Uuid, expected: String) -> Result<checksum::ChecksumResult, DlmanError> {
+        let download = self.get_download(id).await?;
+        if download.status != DownloadStatus::Completed {
+            return Err(DlmanError::InvalidOperation("Only completed downloads can be verified.".into()));
+        }
+        let path = download.destination.join(&download.filename);
+        tokio::task::spawn_blocking(move || checksum::verify_file(&path, &expected))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    /// Whether the media tools are ready, or what downloading them costs.
+    pub async fn media_tools_status(&self) -> dlman_types::MediaToolsStatus {
+        self.youtube.tools_status().await
+    }
+
+    /// Download the pinned media tools through the configured proxy.
+    pub async fn install_media_tools(
+        &self,
+        progress: &(dyn Fn(media::youtube::InstallProgress) + Send + Sync),
+    ) -> Result<(), DlmanError> {
+        let client = self.download_manager.http_client();
+        self.youtube.install_tools(&client, progress).await
+    }
+
+    pub fn cancel_media_tools_install(&self) {
+        self.youtube.cancel_tools_install();
+    }
+
+    pub async fn remove_media_tools(&self) -> Result<(), DlmanError> {
+        self.youtube.remove_tools().await
+    }
+
     /// Delete a queue
     pub async fn delete_queue(&self, id: Uuid) -> Result<(), DlmanError> {
         // Don't allow deleting default queue
@@ -914,10 +985,14 @@ impl DlmanCore {
     /// Update settings (saves to SQLite)
     pub async fn update_settings(&self, settings: Settings) -> Result<(), DlmanError> {
         debug!("Updating settings: default_segments={}", settings.default_segments);
+        // Reject a proxy that cannot be used before saving anything.
+        self.download_manager.update_proxy(Some(&settings.proxy))?;
         // Save to SQLite database (single source of truth)
         self.download_manager.db().save_settings(&settings).await?;
         // Propagate the temp-storage policy so subsequent downloads honor it.
         self.download_manager.set_temp_storage(settings.temp_storage.clone()).await;
+        // Running downloads pick up a new global limit from their next chunk.
+        self.download_manager.budgets.set_global(settings.global_speed_limit).await;
         // Update in-memory cache
         *self.settings.write().await = settings;
         Ok(())
@@ -1011,10 +1086,8 @@ impl DlmanCore {
         };
 
         // 2. Resolve variants from the m3u8
-        let http_client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .unwrap_or_default();
+        // The engine's client carries the user's proxy settings.
+        let http_client = self.download_manager.http_client();
         let resolver = MediaResolver::new(http_client.clone());
         let variants = resolver.resolve(&detected).await?;
 

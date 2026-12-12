@@ -32,6 +32,41 @@ connection setting remain. Splits leave at least 1 MiB on either side.
 - Authored 24 regression tests: 5 range-planning tests, 3 worker-control tests,
   14 persistence/transfer/assembly tests, and 2 desktop store tests.
 
+## In-place scratch file and streaming start
+
+A fresh multi-range transfer now writes every range into one preallocated
+`{id}.part` file at the range's own offset, instead of one `_segment_{n}.part`
+file per range. Splits need no new file, a resume seeks to `start + downloaded`
+(bytes past the checkpoint are rewritten), and publication hard-links the
+finished file into place, so there is no assembly copy. The file is created
+only where preallocation is cheap and does not consume the whole size up front
+on sparse-capable filesystems: NTFS sparse files (`FSCTL_SET_SPARSE`), Linux
+`fallocate`, and APFS. Elsewhere, and for jobs that already have part files,
+the per-range layout and assembly remain. Refresh verification samples bytes at
+absolute offsets in the in-place file.
+
+Transfers open with `GET Range: bytes=0-`. The response's headers replace the
+HEAD probe; its body is handed to the first range's worker, which continues
+reading it. A `206` that does not start at byte 0 and cover the whole file, or
+a refusal such as `416` for an empty file, falls back to the HEAD probe. A `200`
+means ranges are unsupported and the response is the single stream. A pause or
+cancel during the opening request stops it immediately.
+
+Measured with the ignored `throughput_benchmark` (local keep-alive server,
+release build, 1 GiB):
+
+| Connections | Before | After |
+|---|---|---|
+| 1 | 2.11 s | 1.88 s |
+| 8 | 2.72 s (2.96 s assembly) | 1.17 s (no assembly) |
+| 16 | 5.61 s | 1.37 s |
+
+With 8 MiB/s per connection and a 40 ms round trip, 256 MiB over 8 connections
+went from 5.21 s to 4.46 s (the ideal is about 4.1 s). Small files now need one
+request each instead of a probe plus a transfer: 40 files of 512 KiB took
+122 ms each through one shared client. (The earlier 269 ms figure used a new
+client per file, so the two are not directly comparable.)
+
 ## Source review and follow-up fixes
 
 An independent read-only review identified four issues. The implementation now

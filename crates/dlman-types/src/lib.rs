@@ -298,17 +298,32 @@ pub enum PostAction {
     RunCommand(String),
 }
 
-/// Options for creating/updating a queue
+/// Options for creating/updating a queue.
+///
+/// `None` leaves a field unchanged. The clearable fields take `Some(None)`,
+/// which a JSON `null` produces, to remove the current value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueueOptions {
     pub name: Option<String>,
     pub color: Option<String>,
-    pub icon: Option<String>,
+    #[serde(default, deserialize_with = "clearable", skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Option<String>>,
     pub max_concurrent: Option<u32>,
-    pub speed_limit: Option<u64>,
+    #[serde(default, deserialize_with = "clearable", skip_serializing_if = "Option::is_none")]
+    pub speed_limit: Option<Option<u64>>,
     pub segment_count: Option<u32>,
-    pub schedule: Option<Schedule>,
+    #[serde(default, deserialize_with = "clearable", skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Option<Schedule>>,
     pub post_action: Option<PostAction>,
+}
+
+/// A present field, `null` included, is a change; an absent one is not.
+fn clearable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 // ============================================================================
@@ -348,6 +363,58 @@ pub struct Settings {
     /// font follows the active language's recommended default.
     #[serde(default)]
     pub font: Option<String>,
+    /// Notification, toast and update preferences. Flattened so the desktop
+    /// sees them as ordinary settings fields.
+    #[serde(flatten)]
+    pub preferences: Preferences,
+}
+
+/// Connections per download are limited to this range.
+pub const MAX_CONNECTIONS_PER_DOWNLOAD: u32 = 32;
+
+impl Settings {
+    /// The configured connections per download, within the supported range.
+    pub fn connections_per_download(&self) -> u32 {
+        self.default_segments.clamp(1, MAX_CONNECTIONS_PER_DOWNLOAD)
+    }
+}
+
+/// Desktop preferences stored alongside the engine settings. Every field has a
+/// default, so payloads from older releases load unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    #[serde(default = "enabled")]
+    pub notify_on_complete: bool,
+    #[serde(default = "enabled")]
+    pub notify_on_error: bool,
+    #[serde(default = "enabled")]
+    pub notify_sound: bool,
+    #[serde(default = "enabled")]
+    pub toast_show_success: bool,
+    #[serde(default = "enabled")]
+    pub toast_show_error: bool,
+    #[serde(default = "enabled")]
+    pub toast_show_info: bool,
+    #[serde(default = "enabled")]
+    pub auto_check_updates: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            notify_on_complete: true,
+            notify_on_error: true,
+            notify_sound: true,
+            toast_show_success: true,
+            toast_show_error: true,
+            toast_show_info: true,
+            auto_check_updates: true,
+        }
+    }
 }
 
 fn default_language() -> String {
@@ -446,7 +513,7 @@ impl Default for Settings {
                 .map(|p| p.join("DLMan"))
                 .unwrap_or_else(|| PathBuf::from(".")),
             max_concurrent_downloads: 4,
-            default_segments: 4,
+            default_segments: 8,
             global_speed_limit: None,
             theme: Theme::System,
             dev_mode: false,
@@ -460,6 +527,7 @@ impl Default for Settings {
             temp_storage: TempStorageSettings::default(),
             language: default_language(),
             font: None,
+            preferences: Preferences::default(),
         }
     }
 }

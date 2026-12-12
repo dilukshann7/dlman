@@ -3,10 +3,12 @@
 //! Tauri-based desktop application for DLMan.
 
 mod autostart;
+mod checksum;
 mod app_updates;
 mod browser_server;
 mod commands;
 mod log_forward;
+mod media_tools;
 mod state;
 mod tray;
 mod window_manager;
@@ -201,6 +203,12 @@ pub fn run() {
             commands::file_exists,
             commands::execute_post_action,
             commands::move_download_file,
+            // Media tools (downloaded on first use)
+            media_tools::media_tools_status,
+            media_tools::install_media_tools,
+            media_tools::cancel_media_tools_install,
+            media_tools::remove_media_tools,
+            checksum::verify_download_checksum,
             // Window commands
             commands::show_add_download_popup,
             // Dev commands

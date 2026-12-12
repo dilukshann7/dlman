@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.15.0"
+version = "1.16.0"
 edition = "2021"
 authors = ["DLMan Contributors"]
 license = "MIT"
@@ -19,7 +19,7 @@ repository = "https://github.com/dilukshann7/dlman"
 tokio = { version = "1.36", features = ["full"] }
 
 # HTTP client
-reqwest = { version = "0.12", features = ["stream", "json"] }
+reqwest = { version = "0.12", features = ["stream", "json", "socks"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

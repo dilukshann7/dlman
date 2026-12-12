@@ -39,6 +39,14 @@ import { setPendingClipboardUrls } from "@/lib/events";
 import { UpdateBadge } from "@/components/UpdateNotification";
 import type { Download } from "@/types";
 
+/** One entry of an exported download list (fields are untrusted). */
+interface ImportedDownload {
+  url?: unknown;
+  destination?: string;
+  status?: string;
+  queue_id?: string;
+}
+
 const isTauri = () =>
   typeof window !== "undefined" &&
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !==
@@ -199,19 +207,32 @@ export function MenuBar() {
         return;
       }
 
-      for (const dl of importData.downloads) {
+      // Finished entries are history, not work. The rest arrive queued in
+      // their original queue when it exists here, or the default queue.
+      const knownQueues = new Set(queues.map((q) => q.id));
+      const defaultQueue = '00000000-0000-0000-0000-000000000000';
+      let added = 0;
+      let skipped = 0;
+      for (const dl of importData.downloads as ImportedDownload[]) {
+        if (dl.status === 'completed' || dl.status === 'deleted' || typeof dl.url !== 'string') {
+          skipped += 1;
+          continue;
+        }
         try {
           await invoke("add_download", {
             url: dl.url,
             destination: dl.destination,
-            queue_id: dl.queue_id,
+            queue_id: dl.queue_id && knownQueues.has(dl.queue_id) ? dl.queue_id : defaultQueue,
+            start_later: true,
           });
+          added += 1;
         } catch (err) {
           console.error("Failed to import download:", err);
+          skipped += 1;
         }
       }
 
-      toast.success(t('toasts.imported', { n: importData.downloads.length }));
+      toast.success(t('toasts.importedSummary', { n: added, skipped }));
     } catch (error) {
       console.error("Failed to import data:", error);
       toast.error(t('toasts.importFailed'));

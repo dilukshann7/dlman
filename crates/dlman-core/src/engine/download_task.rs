@@ -10,8 +10,8 @@ use reqwest::Client;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::fs::OpenOptions;
+
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
@@ -24,6 +24,9 @@ mod dynamic_tests;
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
 mod transfer_tests;
+#[cfg(test)]
+#[path = "throughput_bench.rs"]
+mod throughput_bench;
 use tracing::{error, info, warn};
 
 /// Resolve the scratch directory for a download's partial segment files,
@@ -137,6 +140,14 @@ pub struct DownloadTask {
     retry_delay_secs: u32,
     /// Optional credentials for authenticated downloads
     credentials: Option<(String, String)>,
+    /// How this transfer's partial bytes are stored; decided before workers start.
+    layout: super::scratch::Layout,
+    /// Whether a fresh multi-range transfer may write into one in-place file.
+    in_place: bool,
+    /// Whether the probe is a `GET bytes=0-` whose body becomes the first range.
+    streaming_probe: bool,
+    /// The probe's open `bytes=0-` response, continued by the first range.
+    opening: Option<(reqwest::Response, u64)>,
 }
 
 impl DownloadTask {
@@ -204,7 +215,23 @@ impl DownloadTask {
             max_retries,
             retry_delay_secs,
             credentials,
+            layout: super::scratch::Layout::Parts,
+            in_place: false,
+            streaming_probe: false,
+            opening: None,
         }
+    }
+
+    /// Probe with the first range's own request instead of a separate HEAD.
+    pub fn with_streaming_probe(mut self, enabled: bool) -> Self {
+        self.streaming_probe = enabled;
+        self
+    }
+
+    /// Let fresh multi-range transfers write in place, avoiding assembly copies.
+    pub fn with_in_place_writes(mut self, enabled: bool) -> Self {
+        self.in_place = enabled;
+        self
     }
     
     /// Get the effective URL for downloading segments
@@ -269,8 +296,12 @@ impl DownloadTask {
         // If no segments, probe URL and initialize them
         if self.download.segments.is_empty() {
             info!("No segments found, initializing...");
-            let supports_range = self.probe_url().await?;
-            
+            match self.initialize_transfer().await {
+                // A stop during the probe is reported by the flag checks below.
+                Ok(()) | Err(DlmanError::Paused) | Err(DlmanError::Cancelled) => {}
+                Err(error) => return Err(error),
+            }
+
             // Check for pause/cancel after probe (which might have taken time)
             if self.cancelled.load(Ordering::Acquire) {
                 self.download.status = DownloadStatus::Cancelled;
@@ -278,39 +309,17 @@ impl DownloadTask {
                 self.emit_status_change(DownloadStatus::Cancelled, None).await;
                 return Ok(());
             }
-            if self.paused.load(Ordering::Acquire) {
+            // An empty map means the probe stopped for a pause, even if the
+            // flag has since been withdrawn.
+            if self.paused.load(Ordering::Acquire) || self.download.segments.is_empty() {
                 self.download.status = DownloadStatus::Paused;
                 self.db.update_download_status(self.download.id, DownloadStatus::Paused, None).await?;
                 self.emit_status_change(DownloadStatus::Paused, None).await;
                 return Ok(());
             }
-            
-            if supports_range && self.download.size.unwrap_or(0) > 1024 * 1024 && self.segment_count > 1 {
-                // Multi-segment download
-                let num_segments = self.segment_count as usize;
-                self.download.segments = self.calculate_segments(num_segments);
-                info!("Initialized {} segments", num_segments);
-            } else {
-                // Single segment download (no range support, small file, or segment_count=1)
-                let size = self.download.size.unwrap_or(u64::MAX);
-                self.download.segments = vec![Segment {
-                    index: 0,
-                    start: 0,
-                    end: if size == u64::MAX || size == 0 { u64::MAX } else { size - 1 },
-                    downloaded: 0,
-                    complete: false,
-                }];
-                info!("Initialized single segment (no range support or small file)");
-            }
-            
-            // Save segments to DB
-            self.db.save_transfer(&self.download).await?;
-            
-            // Emit update event so UI gets size and final URL.
-            self.publish_range_map().await?;
         }
-        
-        self.reconcile_segments().await?;
+
+        self.prepare_scratch().await?;
 
         // Check if all segments are already complete (resuming a finished-but-not-merged download)
         let all_complete = self.download.segments.iter().all(|s| s.complete);
@@ -505,6 +514,11 @@ impl DownloadTask {
             self.credentials.clone(),
             self.download.cookies.clone(),
         ).with_http_context(self.download.size, self.download.etag.clone(), self.download.source_page_url.clone(), super::refresh::expects_html(&self.download.filename));
+        let worker = if self.layout == super::scratch::Layout::InPlace { worker.in_place(&self.temp_dir) } else { worker };
+        let worker = match self.opening.take() {
+            Some((response, end)) => worker.with_opening(response, end),
+            None => worker,
+        };
         
         // Start progress reporter
         let progress_handle = self.spawn_progress_reporter();
@@ -631,9 +645,113 @@ impl DownloadTask {
         })
     }
     
-    /// Probe URL to determine if range requests are supported
-    /// Uses HEAD first, then falls back to partial GET for size/resumability detection
+    /// Probe the address, plan the initial ranges and persist the range map.
+    /// A pause or cancellation during the probe returns before planning; the
+    /// caller then observes the flag.
+    async fn initialize_transfer(&mut self) -> Result<(), DlmanError> {
+        let (paused, cancelled) = (self.paused.clone(), self.cancelled.clone());
+        let stopped = async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                if paused.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        };
+        let streaming = self.streaming_probe;
+        let supports_range = tokio::select! {
+            result = async { if streaming { self.probe_url().await } else { self.probe_with_head().await } } => result?,
+            _ = stopped => return Err(DlmanError::Paused),
+        };
+        if supports_range && self.download.size.unwrap_or(0) > 1024 * 1024 && self.segment_count > 1 {
+            // Multi-segment download
+            let num_segments = self.segment_count as usize;
+            self.download.segments = self.calculate_segments(num_segments);
+            info!("Initialized {} segments", num_segments);
+        } else {
+            // Single segment download (no range support, small file, or segment_count=1)
+            let size = self.download.size.unwrap_or(u64::MAX);
+            self.download.segments = vec![Segment {
+                index: 0,
+                start: 0,
+                end: if size == u64::MAX || size == 0 { u64::MAX } else { size - 1 },
+                downloaded: 0,
+                complete: false,
+            }];
+            info!("Initialized single segment (no range support or small file)");
+        }
+        self.db.save_transfer(&self.download).await?;
+        // Emit update event so UI gets size and final URL.
+        self.publish_range_map().await
+    }
+
+    /// Open the transfer with `GET Range: bytes=0-`. Its headers answer the
+    /// probe, and its body becomes the first range, so data starts flowing one
+    /// round trip earlier than a separate HEAD request. Servers that reject the
+    /// request fall back to the HEAD probe.
     async fn probe_url(&mut self) -> Result<bool, DlmanError> {
+        let response = super::refresh::send_scoped(&self.client, reqwest::Method::GET,
+            &self.download.url, self.download.cookies.as_deref(), self.credentials.as_ref(),
+            self.download.source_page_url.as_deref(), Some("bytes=0-"), None).await?;
+        let status = response.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            let domain = url::Url::parse(&self.download.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_string()))
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(DlmanError::AuthenticationRequired {
+                domain,
+                url: self.download.url.clone(),
+                status: status.as_u16(),
+            });
+        }
+        // 416 (empty files), 405/501 and other refusals keep the old probe.
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            drop(response);
+            return self.probe_with_head().await;
+        }
+        super::refresh::validate_response_for_file(&response, super::refresh::expects_html(&self.download.filename))?;
+        let header = |name| response.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(str::to_owned);
+        let etag = header(reqwest::header::ETAG);
+        let last_modified = header(reqwest::header::LAST_MODIFIED);
+        let content_range = header(reqwest::header::CONTENT_RANGE);
+        let final_url = response.url().to_string();
+        let (supports_range, requested_end) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            match content_range.as_deref().map(super::refresh::parse_content_range) {
+                Some(Ok((0, end, total))) if end.checked_add(1) == Some(total) => {
+                    self.download.size = Some(total);
+                    (true, end)
+                }
+                // A partial answer that does not cover the whole file: probe again.
+                _ => {
+                    drop(response);
+                    return self.probe_with_head().await;
+                }
+            }
+        } else {
+            // The server ignored the range: this response is the only stream.
+            if self.download.size.is_none() {
+                self.download.size = response.content_length();
+            }
+            let end = match self.download.size {
+                Some(size) if size > 0 => size - 1,
+                _ => u64::MAX,
+            };
+            (false, end)
+        };
+        self.download.etag = etag;
+        self.download.last_modified = last_modified;
+        if final_url != self.download.url {
+            self.download.final_url = Some(final_url);
+        }
+        self.download.supports_range = supports_range;
+        self.opening = Some((response, requested_end));
+        Ok(supports_range)
+    }
+
+    /// Probe with HEAD, falling back to a one-byte GET for size and ranges.
+    async fn probe_with_head(&mut self) -> Result<bool, DlmanError> {
         // Apply credentials if available.
         // Apply browser cookies if available (session-based auth).
         let response = super::refresh::send_scoped(&self.client, reqwest::Method::HEAD,
@@ -777,12 +895,43 @@ impl DownloadTask {
         segments
     }
     
+    /// Pick the storage layout, then reconcile the files that already exist.
+    async fn prepare_scratch(&mut self) -> Result<(), DlmanError> {
+        use super::scratch::{create_in_place, existing_layout, in_place_path, Layout};
+        self.layout = match existing_layout(&self.temp_dir, self.download.id, &self.download.segments).await? {
+            Some(layout) => layout,
+            None if self.in_place
+                && self.can_rebalance()
+                && self.download.segments.iter().all(|s| s.downloaded == 0 && !s.complete) =>
+            {
+                let size = self.download.size.unwrap_or(0);
+                // Sparse files reserve nothing, so check space before starting.
+                if let Ok(available) = fs2::available_space(&self.temp_dir) {
+                    if available < size {
+                        return Err(DlmanError::InvalidOperation(format!(
+                            "Not enough disk space: the download needs {} bytes but {} are free.",
+                            size, available
+                        )));
+                    }
+                }
+                let path = in_place_path(&self.temp_dir, self.download.id);
+                if create_in_place(path, size).await? { Layout::InPlace } else { Layout::Parts }
+            }
+            None => Layout::Parts,
+        };
+        info!("Download {} stores partial data as {:?}", self.download.id, self.layout);
+        self.reconcile_segments().await
+    }
+
     /// Reconcile retained files before counters, scheduling, or merge use them.
     async fn reconcile_segments(&mut self) -> Result<(), DlmanError> {
         super::segmentation::validate_map(&self.download.segments, self.download.size, false)?;
+        if self.layout == super::scratch::Layout::InPlace {
+            return self.reconcile_in_place().await;
+        }
         let mut total = 0u64;
         for segment in &mut self.download.segments {
-            let path = self.temp_dir.join(format!("{}_segment_{}.part", self.download.id, segment.index));
+            let path = super::scratch::part_path(&self.temp_dir, self.download.id, segment.index);
             let length = match tokio::fs::metadata(&path).await {
                 Ok(metadata) if metadata.is_file() => metadata.len(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -806,22 +955,53 @@ impl DownloadTask {
         Ok(())
     }
 
+    /// In place, saved progress is authoritative: workers persist a range only
+    /// after its bytes are synced, and neighbours share the file length.
+    async fn reconcile_in_place(&mut self) -> Result<(), DlmanError> {
+        let path = super::scratch::in_place_path(&self.temp_dir, self.download.id);
+        let length = match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => return Err(super::refresh::invalid("Required partial download data is missing or unreadable.")),
+        };
+        if self.download.size != Some(length) {
+            return Err(super::refresh::invalid("In-place download file size is inconsistent; data was preserved."));
+        }
+        let total = self.download.segments.iter().try_fold(0u64, |total, segment| {
+            total.checked_add(segment.downloaded)
+        }).ok_or_else(|| super::refresh::invalid("Invalid partial segment size."))?;
+        self.download.downloaded = total;
+        self.total_downloaded.store(total, Ordering::Release);
+        self.db.update_download_progress(self.download.id, total).await?;
+        Ok(())
+    }
+
     /// Publish only a complete map, keeping the segment files until the completion
     /// transaction succeeds. The staging name lives on the destination volume.
     async fn merge_segments(&mut self) -> Result<Vec<u64>, DlmanError> {
         self.download.segments.sort_by_key(|segment| segment.start);
         super::segmentation::validate_map(&self.download.segments, self.download.size, true)?;
         let mut sizes = Vec::with_capacity(self.download.segments.len());
+        // Source files in output order with their exact lengths.
         let mut parts = Vec::with_capacity(self.download.segments.len());
-        for segment in &self.download.segments {
-            let path = self.temp_dir.join(format!("{}_segment_{}.part", self.download.id, segment.index));
+        if self.layout == super::scratch::Layout::InPlace {
+            let path = super::scratch::in_place_path(&self.temp_dir, self.download.id);
             let meta = tokio::fs::symlink_metadata(&path).await?;
-            if !meta.is_file() || meta.len() != segment.downloaded
-                || (!segment.is_unknown_size() && meta.len() != segment.size()) {
-                return Err(super::refresh::invalid("Partial segment length is inconsistent; file was preserved."));
+            if !meta.is_file() || self.download.size != Some(meta.len()) {
+                return Err(super::refresh::invalid("In-place download file size is inconsistent; data was preserved."));
             }
-            sizes.push(meta.len());
-            parts.push(path);
+            sizes.extend(self.download.segments.iter().map(|segment| segment.downloaded));
+            parts.push((path, meta.len()));
+        } else {
+            for segment in &self.download.segments {
+                let path = super::scratch::part_path(&self.temp_dir, self.download.id, segment.index);
+                let meta = tokio::fs::symlink_metadata(&path).await?;
+                if !meta.is_file() || meta.len() != segment.downloaded
+                    || (!segment.is_unknown_size() && meta.len() != segment.size()) {
+                    return Err(super::refresh::invalid("Partial segment length is inconsistent; file was preserved."));
+                }
+                sizes.push(meta.len());
+                parts.push((path, meta.len()));
+            }
         }
         self.check_assembly_control()?;
         tokio::fs::create_dir_all(&self.download.destination).await?;
@@ -836,7 +1016,7 @@ impl DownloadTask {
         // A link to that validated file needs no second full read, write or file
         // sync. Custom scratch volumes and filesystems without hard links take
         // the normal copy path. Neither path removes a part before DB completion.
-        let linked = if let [part] = parts.as_slice() {
+        let linked = if let [(part, _)] = parts.as_slice() {
             match tokio::fs::hard_link(part, &path).await {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
@@ -847,30 +1027,18 @@ impl DownloadTask {
         if linked {
             staging = tempfile::TempPath::from_path(path);
             let meta = tokio::fs::symlink_metadata(&*staging).await?;
-            if !meta.is_file() || meta.len() != sizes[0] {
+            if !meta.is_file() || meta.len() != parts[0].1 {
                 return Err(super::refresh::invalid("Partial segment changed during publication."));
             }
         } else {
-            let mut output = OpenOptions::new().create_new(true).write(true).open(&path).await?;
+            let output = OpenOptions::new().create_new(true).write(true).open(&path).await?;
             staging = tempfile::TempPath::from_path(path);
-            let mut buffer = vec![0u8; 1024 * 1024];
-            for (part, expected) in parts.iter().zip(&sizes) {
-                self.check_assembly_control()?;
-                let mut input = File::open(part).await?;
-                let mut copied = 0u64;
-                loop {
-                    self.check_assembly_control()?;
-                    let length = input.read(&mut buffer).await?;
-                    if length == 0 { break; }
-                    output.write_all(&buffer[..length]).await?;
-                    copied += length as u64;
-                }
-                if copied != *expected {
-                    return Err(super::refresh::invalid("Partial segment changed during assembly; files were preserved."));
-                }
-            }
-            output.flush().await?;
-            output.sync_all().await?;
+            let output = output.into_std().await;
+            let paused = self.paused.clone();
+            let cancelled = self.cancelled.clone();
+            tokio::task::spawn_blocking(move || assemble(output, &parts, &paused, &cancelled))
+                .await
+                .map_err(std::io::Error::other)??;
         }
         self.publish_staging(staging).await?;
         Ok(sizes)
@@ -905,7 +1073,7 @@ impl DownloadTask {
             match result {
                 Ok(()) => {
                     #[cfg(unix)]
-                    File::open(&self.download.destination).await?.sync_all().await?;
+                    tokio::fs::File::open(&self.download.destination).await?.sync_all().await?;
                     return Ok(());
                 }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -921,10 +1089,12 @@ impl DownloadTask {
 
 
     async fn cleanup_segments(&self) {
-        for segment in &self.download.segments {
-            let path = self.temp_dir.join(format!("{}_segment_{}.part", self.download.id, segment.index));
-            if let Err(error) = tokio::fs::remove_file(&path).await {
-                warn!("Failed to remove temp file {:?}: {}", path, error);
+        for path in super::scratch::scratch_files(&self.temp_dir, self.download.id, &self.download.segments) {
+            match tokio::fs::remove_file(&path).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    warn!("Failed to remove temp file {:?}: {}", path, error);
+                }
+                _ => {}
             }
         }
         // Best-effort: remove the scratch dir now that this download's parts are
@@ -978,6 +1148,58 @@ impl DownloadTask {
             error,
         });
     }
+}
+
+/// Concatenate parts into `output` on a blocking thread, checking pause and
+/// cancellation between chunks, then sync the result.
+fn assemble(
+    mut output: std::fs::File,
+    parts: &[(PathBuf, u64)],
+    paused: &AtomicBool,
+    cancelled: &AtomicBool,
+) -> Result<(), DlmanError> {
+    use std::io::{Read, Write};
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    let control = || -> Result<(), DlmanError> {
+        if paused.load(Ordering::Acquire) {
+            cancelled.store(true, Ordering::Release);
+            return Err(DlmanError::Paused);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DlmanError::Cancelled);
+        }
+        Ok(())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut buffer = vec![0u8; CHUNK as usize];
+    for (part, expected) in parts {
+        control()?;
+        let mut input = std::fs::File::open(part)?;
+        let mut copied = 0u64;
+        loop {
+            control()?;
+            // On Linux, io::copy uses copy_file_range, which stays in the kernel
+            // and can share extents on copy-on-write file systems.
+            #[cfg(target_os = "linux")]
+            let length = std::io::copy(&mut (&mut input).take(CHUNK), &mut output)?;
+            #[cfg(not(target_os = "linux"))]
+            let length = {
+                let length = input.read(&mut buffer)?;
+                output.write_all(&buffer[..length])?;
+                length as u64
+            };
+            if length == 0 {
+                break;
+            }
+            copied += length;
+        }
+        if copied != *expected {
+            return Err(super::refresh::invalid("Partial segment changed during assembly; files were preserved."));
+        }
+    }
+    output.flush()?;
+    output.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
