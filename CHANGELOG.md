@@ -1,5 +1,98 @@
 # Changelog
 
+## [1.17.0] - 2026-12-25
+
+### Changed
+
+- Servers that limit connections no longer slow down or break a download. When a host refuses extra connections (HTTP 403, 429, 503, an error page or a closed connection) while it serves others, DLMan keeps the accepted ones busy, remembers the limit for all downloads from that host and carefully tries more later. Such downloads used to fail, or to wait about half a minute for every retry.
+- A connection that stalls or is far slower than the others is replaced, continuing after the bytes it already has. One bad connection used to hold up the end of a download for up to a minute, or make it fail.
+- An open connection continues into the next part of the file when no other connection delivers it or the other one crawls. A server that allows or favours one connection serves the file in one stream, as it does for a browser.
+- Long downloads check once whether the server delivers more over one connection than over several, as servers with hard disks may do, and then use the faster way.
+- Parts are divided further only when a new connection pays off, which avoids needless requests at the start and the end of a download.
+- Progress is saved without interrupting the transfer.
+- With temporary storage on "auto", partial files are kept on the destination's own drive when that is another local SSD, which avoids copying the finished file between drives.
+- Secure connections use TLS 1.3 on Windows where the server supports it, which saves a round trip per connection.
+- Starting a download reuses the connection that was opened to read its details.
+- Videos download over several connections, following the connections setting (up to 16 for websites and 8 for YouTube).
+- Downloads and queues that were running when DLMan closed or crashed continue at the next start, within the concurrency limits. Paused downloads stay paused.
+- Interrupted videos retry by themselves with the retry settings and keep what they received.
+- The browser keeps its own copy of a download (paused in Chromium-based browsers) until DLMan has really started or queued it, and continues with it if the dialog is dismissed, the start fails or DLMan closes.
+- The window stays responsive during fast downloads; progress is shown four times a second.
+- Finished videos are moved instead of copied when they stay on the same disk.
+- The default queue can no longer be deleted.
+
+### Security
+
+- Web pages can no longer use DLMan's local interface, and the download list it returns contains no full addresses, cookies or local paths.
+- Exports leave out browser cookies and the proxy login. The CLI includes them with `--include-secrets`.
+- Names sent by a server are cleaned before they are used, and cookies and logins are sent only to the site they belong to.
+
+### Fixed
+
+#### Downloads
+
+- Parts of two versions of a file are no longer joined when the file changes on the server during the download.
+- After a power failure, data that never reached the disk no longer counts as downloaded.
+- Downloads whose parts were divided while running can get a new address, and keep the browser identity that belongs to the new cookies.
+- Changing the folder or the temporary storage of a stopped download no longer loses its progress later.
+- Files with a full path of 260 characters or more are saved on Windows.
+- Links added without a name take the name the server sends when the download starts.
+- A login can be used for one download without being saved.
+- Links that redirect every request to a different mirror, and hosts whose servers label the same file differently, no longer fail because of that.
+- A download leaves a mirror that stays unavailable, and keeps working connections when its link has expired.
+- Redirects with unescaped names or with a cookie check are followed.
+- If a redirect leads to a site that needs a login, DLMan asks for that site's login and uses it. It used to ask again and again.
+- Files that a server labels as a web page although it sends them as attachments are downloaded.
+- Servers with invalid answers to partial requests are asked for the whole file.
+- An invalid waiting time sent by a server can no longer crash DLMan, and none delays a download by more than ten minutes.
+- A second download from a host that limits connections waits for its turn instead of asking for a login.
+- Pausing a download before the server has answered no longer cancels it, and a pause is never undone by a start that was still waiting.
+- Cancelling or deleting a download that has just finished no longer leaves it in the wrong state.
+- The end of a small file is no longer held up by one slow connection.
+- On servers that limit connections, DLMan no longer closes the one connection that was accepted when the others are refused.
+- A download whose server has vanished, or answers without sending data, fails after its retries instead of trying forever.
+- The login prompt saves logins for sites without encryption so that they are found again.
+- Full download addresses, which can contain access keys, are no longer written to the log.
+- Bad connections are also replaced while a speed limit is set, and a changed limit applies at once.
+- Links whose server refuses or wrongly answers a request for details (HEAD) show the right name and size.
+- Pausing waits until the progress is saved, and never marks a download as paused that has just finished.
+- Files that are stored compressed (such as `.gz`) are accepted when the server labels them as compressed content.
+- Names with non-ASCII characters sent directly in the server's headers are read correctly.
+- Moving a completed file never overwrites another one; it gets a free name instead.
+
+#### Queues and schedules
+
+- Batch import, "Resume selected" and queues respect the queue and global limits; the rest wait their turn. Raising a limit or pausing a download starts the next one at once.
+- Pausing the downloads of a running queue one after another pauses all of them.
+- A download that cannot start is marked as failed instead of holding up its queue.
+- Schedules missed while the computer slept or DLMan was closed are made up for, overnight schedules stop the next morning, and only the desktop app follows them.
+- A queue's action at the end also runs when its last download failed.
+- "Move to queue" and deleting a queue take effect.
+- `dlman queue start` stays open until the queue has finished.
+
+#### Videos
+
+- A video with parts that cannot be downloaded fails and can be retried, instead of being saved with gaps.
+- Videos whose playlists do not list codecs can be downloaded, and the original audio language is preferred over dubbed tracks.
+- Changed speed limits apply to running videos; other queue changes no longer restart them.
+- Deleting an unfinished video deletes its partial files.
+- The download of the media tools continues after a network error.
+- The media tools can be installed again on Windows and Linux. The FFmpeg build that 1.16.0 downloads was removed by its publisher.
+
+#### Browser extension
+
+- Downloads from the browser wait for an open dialog instead of replacing its link, and use the browser's cookies, identity and Firefox container, also in batches.
+- Files that answer a submitted form and downloads in private windows stay in the browser.
+- A changed integration port takes effect at once, and the settings show why the extension cannot connect.
+
+#### Desktop app
+
+- Links that start DLMan open the download dialog.
+- Export, Import and "Start queue" in the menu, the message and sound switches, and "Remember last used path" work.
+- The close button quits DLMan when "Minimize to tray" is off.
+- "Clear completed" and "Clear failed" remove only the downloads shown. Delete dialogs focus Cancel first.
+- Batch import says how many links could not be added.
+
 ## [1.16.0] - 2026-12-12
 
 ### Added
