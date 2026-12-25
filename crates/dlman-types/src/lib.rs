@@ -55,6 +55,10 @@ pub struct Download {
     /// Format: "name1=value1; name2=value2" (standard HTTP Cookie header format)
     #[serde(default)]
     pub cookies: Option<String>,
+    /// The browser's User-Agent, for downloads handed over with its cookies:
+    /// some servers bind a session to it.
+    #[serde(default)]
+    pub user_agent: Option<String>,
     /// Optional provider job data, parsed independently for each download.
     #[serde(default)]
     pub youtube: Option<serde_json::Value>,
@@ -95,6 +99,7 @@ impl Download {
             completed_at: None,
             retry_count: 0,
             cookies: None,
+            user_agent: None,
             youtube: None,
             web_media: None,
         }
@@ -105,6 +110,12 @@ impl Download {
             Some(size) if size > 0 => (self.downloaded as f64 / size as f64) * 100.0,
             _ => 0.0,
         }
+    }
+
+    /// A copy to show or share: without the browser session it was added with.
+    pub fn without_secrets(mut self) -> Self {
+        self.cookies = None;
+        self
     }
 }
 
@@ -222,7 +233,7 @@ impl Queue {
 }
 
 /// Schedule for automatic queue start/stop
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
     pub enabled: bool,
     pub start_time: Option<NaiveTime>,
@@ -295,6 +306,8 @@ pub enum PostAction {
     Sleep,
     Hibernate,
     Notify,
+    /// Releases up to 1.16.0 stored this as `runcommand`.
+    #[serde(rename = "run_command", alias = "runcommand")]
     RunCommand(String),
 }
 
@@ -318,7 +331,7 @@ pub struct QueueOptions {
 }
 
 /// A present field, `null` included, is a change; an absent one is not.
-fn clearable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub fn clearable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -376,6 +389,12 @@ impl Settings {
     /// The configured connections per download, within the supported range.
     pub fn connections_per_download(&self) -> u32 {
         self.default_segments.clamp(1, MAX_CONNECTIONS_PER_DOWNLOAD)
+    }
+
+    /// A copy to show or share: without the proxy login.
+    pub fn without_secrets(mut self) -> Self {
+        self.proxy = self.proxy.without_secrets();
+        self
     }
 }
 
@@ -457,6 +476,42 @@ impl Default for ProxySettings {
             username: None,
             password: None,
         }
+    }
+}
+
+impl ProxySettings {
+    /// A copy without the password, which may also be part of an address.
+    pub fn without_secrets(mut self) -> Self {
+        self.password = None;
+        for address in [&mut self.http_proxy, &mut self.https_proxy].into_iter().flatten() {
+            *address = without_userinfo(address);
+        }
+        self
+    }
+
+    /// Take back from `saved` the login that [`Self::without_secrets`] removed.
+    /// Only for the same proxies and user: it must not reach another server.
+    pub fn restore_secrets(&mut self, saved: &Self) {
+        let public = saved.clone().without_secrets();
+        if self.http_proxy == public.http_proxy
+            && self.https_proxy == public.https_proxy
+            && self.username == public.username
+        {
+            self.http_proxy = saved.http_proxy.clone();
+            self.https_proxy = saved.https_proxy.clone();
+            self.password = saved.password.clone();
+        }
+    }
+}
+
+/// `http://user:password@host:8080` without `user:password@`. Proxy addresses
+/// may omit the scheme, so this does not require a complete URL.
+fn without_userinfo(address: &str) -> String {
+    let start = address.find("://").map_or(0, |at| at + 3);
+    let end = address[start..].find(['/', '?', '#']).map_or(address.len(), |at| start + at);
+    match address[start..end].rfind('@') {
+        Some(at) => format!("{}{}", &address[..start], &address[start + at + 1..]),
+        None => address.to_string(),
     }
 }
 
