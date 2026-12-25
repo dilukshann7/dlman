@@ -112,6 +112,9 @@ Click the extension icon → Settings to configure:
 2. Check that "Auto-intercept downloads" is enabled
 3. Verify the file type matches your intercept patterns
 4. Make sure the website isn't in your disabled sites list
+5. Files that answer a submitted form, and downloads in private windows, always stay in the browser
+
+The browser keeps its own copy (Chrome pauses it) until DLMan has taken the download over, and continues with it otherwise.
 
 ---
 

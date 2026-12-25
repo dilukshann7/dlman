@@ -2,6 +2,7 @@ import type {
   ShowDialogRequest,
   ShowDialogResponse,
   ShowBatchDialogRequest,
+  HandoffStatus,
   StatusResponse,
   Queue,
   Download,
@@ -45,7 +46,7 @@ export interface DlmanClientOptions {
 
 export class DlmanClient {
   private ws: WebSocket | null = null;
-  private options: DlmanClientOptions;
+  readonly options: DlmanClientOptions;
   private isConnecting = false;
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
   private intentionalClose = false;
@@ -309,6 +310,24 @@ export class DlmanClient {
     }
   }
 
+  /**
+   * Whether the app has taken an offered download over.
+   * Returns undefined while the app cannot be reached.
+   */
+  async handoffStatus(id: string): Promise<HandoffStatus | undefined> {
+    try {
+      return (await this.httpRequest<{ status: HandoffStatus }>('GET', `/api/handoffs/${encodeURIComponent(id)}`)).status;
+    } catch (error) {
+      // A restarted app knows nothing about the offer and will not download it.
+      return (error as { status?: number })?.status === 404 ? 'rejected' : undefined;
+    }
+  }
+
+  /** Take an offer back. The app keeps a download that the user already added. */
+  async withdrawHandoff(id: string): Promise<void> {
+    await this.httpRequest('POST', `/api/handoffs/${encodeURIComponent(id)}/withdraw`).catch(() => {});
+  }
+
   async pauseDownload(id: string): Promise<{ success: boolean; error?: string }> {
     try {
       return await this.httpRequest<{ success: boolean; error?: string }>(
@@ -405,14 +424,18 @@ let clientInstance: DlmanClient | null = null;
 
 /**
  * Get or create the singleton DLMan client.
- * Options are only used when creating the first instance.
+ * Another port replaces the instance; other options are added to it. Callers
+ * race while a worker wakes up, so the first one must not decide for the rest.
  */
 export function getDlmanClient(options?: Partial<DlmanClientOptions>): DlmanClient {
+  if (clientInstance && options?.port && options.port !== clientInstance.options.port) {
+    options = { ...clientInstance.options, ...options };
+    resetDlmanClient();
+  }
   if (!clientInstance) {
-    clientInstance = new DlmanClient({
-      port: options?.port || 7899,
-      ...options,
-    });
+    clientInstance = new DlmanClient({ ...options, port: options?.port || 7899 });
+  } else if (options) {
+    Object.assign(clientInstance.options, options, { port: clientInstance.options.port });
   }
   return clientInstance;
 }

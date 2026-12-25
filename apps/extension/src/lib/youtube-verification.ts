@@ -1,9 +1,12 @@
 import { parseYoutubeVerificationUrl, shareYoutubeSession, type YoutubeVerificationRequest } from '../../../../shared/youtube-verification.mjs';
 import { getDlmanClient } from './api-client';
+import { settingsStorage } from './storage';
 
 const STORAGE_PREFIX = 'youtube-verification:';
 const TTL = 10 * 60 * 1000;
 type Requests = Record<string, YoutubeVerificationRequest>;
+// The approval may be what wakes the worker, before anything knows the port.
+const desktopClient = async () => getDlmanClient({ port: (await settingsStorage.get()).port });
 interface Sender { id?: string; url?: string; frameId?: number; tab?: { id?: number } }
 
 async function readRequests(): Promise<Requests> {
@@ -47,13 +50,13 @@ export async function handleYoutubeVerificationMessage(message: { type: string; 
     const response = await shareYoutubeSession(request, {
       getTab: (id) => browser.tabs.get(id),
       getCookies: (details) => browser.cookies.getAll(details),
-      submit: (payload) => getDlmanClient().submitYoutubeVerification(payload),
+      submit: async (payload) => (await desktopClient()).submitYoutubeVerification(payload),
     });
     await browser.storage.local.remove(`${STORAGE_PREFIX}${token}`);
     return response;
   }
   if (message.type === 'youtube-verification-cancel') {
-    await getDlmanClient().cancelYoutubeVerification(token);
+    await (await desktopClient()).cancelYoutubeVerification(token);
     await browser.storage.local.remove(`${STORAGE_PREFIX}${token}`);
     return { success: true };
   }

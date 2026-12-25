@@ -98,6 +98,8 @@ export interface MediaDownloadRequest {
   output_filename?: string;
   /** Target queue ID */
   queue_id?: string;
+  /** Browser identity that belongs to the cookies */
+  user_agent?: string;
 }
 
 /** Response after initiating a media download */
@@ -105,6 +107,7 @@ export interface MediaDownloadResponse {
   success: boolean;
   download_id?: string;
   error?: string;
+  handoff_id?: string;
 }
 
 // ============================================================================

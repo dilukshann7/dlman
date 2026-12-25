@@ -59,6 +59,16 @@ export function extractFilename(url: string): string {
 }
 
 /**
+ * Check if a file name or path matches one of the glob patterns
+ */
+export function matchesPatterns(name: string, patterns: string[]): boolean {
+  return patterns.some((pattern) => {
+    const glob = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp(`${glob}$`, 'i').test(name);
+  });
+}
+
+/**
  * Check if a URL matches download patterns
  * Handles URLs with query parameters and fragments
  */
@@ -66,21 +76,7 @@ export function isDownloadableUrl(url: string, patterns: string[]): boolean {
   try {
     const urlObj = new URL(url);
     // Get just the pathname without query params
-    const pathname = urlObj.pathname.toLowerCase();
-    
-    for (const pattern of patterns) {
-      // Convert glob pattern to regex
-      const regexPattern = pattern
-        .toLowerCase()
-        .replace(/\./g, '\\.')
-        .replace(/\*/g, '.*')
-        .replace(/\?/g, '.');
-      
-      const regex = new RegExp(`${regexPattern}$`, 'i');
-      if (regex.test(pathname)) {
-        return true;
-      }
-    }
+    return matchesPatterns(urlObj.pathname, patterns);
   } catch {
     // If URL parsing fails, try simple pattern matching on the full URL
     const lowercaseUrl = url.toLowerCase();

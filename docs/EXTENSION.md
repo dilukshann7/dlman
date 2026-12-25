@@ -112,9 +112,11 @@ The extension communicates with the desktop app through a local HTTP/WebSocket s
 | GET | `/ping` | Health check |
 | GET | `/api/status` | Get app status |
 | GET | `/api/queues` | List download queues |
-| GET | `/api/downloads` | List all downloads |
-| POST | `/api/downloads` | Add a new download |
-| POST | `/api/show-dialog` | Request to show the new download dialog |
+| GET | `/api/downloads` | List all downloads (the fields shown in the popup only) |
+| POST | `/api/show-dialog` | Show the new download dialog; returns a `handoff_id` |
+| POST | `/api/show-dialog/batch` | Show the batch dialog for several links |
+| GET | `/api/handoffs/:id` | Whether DLMan took over the offered download |
+| POST | `/api/handoffs/:id/withdraw` | Take an offer back |
 | POST | `/api/media/download` | Download a detected media stream (direct/HLS/DASH) |
 | POST | `/api/downloads/:id/pause` | Pause a download |
 | POST | `/api/downloads/:id/resume` | Resume a download |
@@ -123,14 +125,22 @@ The extension communicates with the desktop app through a local HTTP/WebSocket s
 
 #### Show Dialog Flow
 
-When the extension intercepts a download, it:
+When the extension intercepts a download:
 
-1. Sends a request to `/api/show-dialog` with the URL
-2. Receives a deep link URL (`dlman://add-download?url=...`)
-3. Opens the deep link via the content script
-4. The desktop app receives the deep link and opens the New Download dialog
-5. User can configure the download (destination, queue, etc.)
-6. User clicks "Start Download" or "Download Later"
+1. It pauses the browser's own download (in Chromium-based browsers) and sends
+   the link to `/api/show-dialog`, which answers with a `handoff_id`
+2. The desktop app opens the New Download dialog. If a dialog is already open,
+   the download waits for it
+3. The extension asks `GET /api/handoffs/:id` what became of the offer
+4. When the user clicks "Start Download" and the transfer really starts, or
+   clicks "Download Later", the offer is accepted and the browser's copy is
+   removed
+5. When the user closes the dialog, or DLMan cannot take the download, the offer
+   is rejected and the browser continues its own download
+6. `POST /api/handoffs/:id/withdraw` takes an offer back when the browser has
+   finished the file itself or continues with it
+
+Requests that come from web pages are refused.
 
 This flow ensures the user always has control over:
 - Where to save the file

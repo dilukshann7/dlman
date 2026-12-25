@@ -70,6 +70,7 @@ function formatSpeed(bytesPerSecond: number): string {
 }
 
 function DownloadItem({ download }: DownloadItemProps) {
+  const port = usePopupStore((state) => state.settings?.port);
   const [isLoading, setIsLoading] = useState(false);
   const progress = download.size 
     ? (download.downloaded / download.size) * 100 
@@ -78,7 +79,7 @@ function DownloadItem({ download }: DownloadItemProps) {
   const handlePause = async () => {
     setIsLoading(true);
     try {
-      const client = getDlmanClient();
+      const client = getDlmanClient({ port });
       await client.pauseDownload(download.id);
     } catch (err) {
       console.error('Failed to pause:', err);
@@ -90,7 +91,7 @@ function DownloadItem({ download }: DownloadItemProps) {
   const handleResume = async () => {
     setIsLoading(true);
     try {
-      const client = getDlmanClient();
+      const client = getDlmanClient({ port });
       await client.resumeDownload(download.id);
     } catch (err) {
       console.error('Failed to resume:', err);
@@ -102,7 +103,7 @@ function DownloadItem({ download }: DownloadItemProps) {
   const handleCancel = async () => {
     setIsLoading(true);
     try {
-      const client = getDlmanClient();
+      const client = getDlmanClient({ port });
       await client.cancelDownload(download.id);
     } catch (err) {
       console.error('Failed to cancel:', err);

@@ -145,19 +145,40 @@ export interface ShowDialogRequest {
   referrer?: string;
   filename?: string;
   cookies?: string;
+  /** Where the browser's redirects ended, and the cookies of that origin */
+  final_url?: string;
+  final_cookies?: string;
+  user_agent?: string;
+  size?: number;
+  /** The browser has already received this address as a file */
+  is_file?: boolean;
+}
+
+/** One link of a batch, with the browser's context for that address */
+export interface BatchLink {
+  url: string;
+  cookies?: string;
+  referrer?: string;
 }
 
 /** Request to show the batch download dialog in the desktop app */
 export interface ShowBatchDialogRequest {
   urls: string[];
   referrer?: string;
+  items?: BatchLink[];
+  user_agent?: string;
 }
 
 /** Response from show-dialog endpoints */
 export interface ShowDialogResponse {
   success: boolean;
   error?: string;
+  /** Lets the browser ask whether the app took the download over */
+  handoff_id?: string;
 }
+
+/** What became of a download offered to the desktop app */
+export type HandoffStatus = 'pending' | 'accepted' | 'rejected';
 
 export interface StatusResponse {
   connected: boolean;

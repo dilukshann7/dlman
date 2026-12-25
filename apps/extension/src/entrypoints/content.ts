@@ -423,9 +423,10 @@ export default defineContentScript({
       const result = await browser.runtime.sendMessage({
         type: 'media-download',
         request,
-      }) as { success?: boolean; error?: string };
+      }) as { success?: boolean; sent?: boolean; error?: string };
       if (!result?.success) throw new Error(result?.error || 'Download was not accepted.');
-      showDlmanToast(1);
+      // Without DLMan the browser downloads the file and shows that itself.
+      if (result.sent) showDlmanToast(1);
     }, (media) => media.protocol === 'webpage' ? resolveWebpageMedia(media, media.discovery_status === 'failed') : resolveYoutubeMedia(media));
     const youtubeController = new YoutubeController(overlayManager);
 

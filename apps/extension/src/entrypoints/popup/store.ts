@@ -129,7 +129,7 @@ export const usePopupStore = create<PopupState>((set, get) => ({
   },
 
   refresh: async () => {
-    const client = getDlmanClient();
+    const client = getDlmanClient({ port: get().settings?.port });
 
     try {
       const [downloads, queues] = await Promise.all([

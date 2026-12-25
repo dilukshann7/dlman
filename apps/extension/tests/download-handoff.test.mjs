@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { handoffBrowserDownload, isTransferableUrl } from '../src/lib/download-handoff.ts';
+import { handoffBrowserDownload, HANDOFF_PATIENCE, isTransferableUrl, reviewHandoff } from '../src/lib/download-handoff.ts';
 
-function harness({ records = [active, active, cancelled], result = { success: true }, cancelError = false, eraseError = false } = {}) {
+// Without a handoff id, the desktop is an older version that reports nothing.
+function harness({ records = [active, active, cancelled], result = { success: true }, cancelError = false } = {}) {
   const calls = [];
   const downloads = {
     search: async ({ id }) => {
@@ -13,7 +14,7 @@ function harness({ records = [active, active, cancelled], result = { success: tr
       return record ? [record] : [];
     },
     cancel: async (id) => { assert.equal(id, 17); calls.push('cancel'); if (cancelError) throw new Error('cannot cancel'); },
-    erase: async ({ id }) => { assert.equal(id, 17); calls.push('erase'); if (eraseError) throw new Error('history unavailable'); },
+    erase: async () => { calls.push('erase'); },
   };
   return { calls, run: () => handoffBrowserDownload(17, downloads, async () => {
     calls.push('submit');
@@ -33,10 +34,16 @@ test('only HTTP(S) links can leave the browser; object URLs and local files cann
   assert.equal(isTransferableUrl('http://example.com/x.zip'), true);
 });
 
-test('only a positive desktop acknowledgement allows cancellation and cleanup', async () => {
+test('an opened dialog leaves the original alone until the desktop decides', async () => {
+  const h = harness({ records: [active, { ...active, startTime: 'then' }], result: { success: true, handoff_id: 'h1' } });
+  assert.deepEqual(await h.run(), { status: 'offered', handoff: 'h1', startTime: 'then' });
+  assert.deepEqual(h.calls, ['inspect', 'submit', 'inspect']);
+});
+
+test('an older desktop replaces the original, which stays in the list to be retried', async () => {
   const h = harness();
   assert.equal((await h.run()).status, 'redirected');
-  assert.deepEqual(h.calls, ['inspect', 'submit', 'inspect', 'cancel', 'inspect', 'erase']);
+  assert.deepEqual(h.calls, ['inspect', 'submit', 'inspect', 'cancel', 'inspect']);
 });
 
 test('rejected, malformed or timed-out desktop replies never touch the original', async () => {
@@ -55,18 +62,27 @@ test('completed, paused, interrupted, removed or unreadable originals are not su
   }
 });
 
-test('a transfer that completes or the user pauses during handoff keeps its history', async () => {
-  for (const record of [complete, { ...active, paused: true }, cancelled, null, new Error('unavailable')]) {
-    const h = harness({ records: [active, record] });
+test('a download the user pauses or ends during the handoff is left to the browser', async () => {
+  for (const record of [{ ...active, paused: true }, cancelled, null, new Error('unavailable')]) {
+    const h = harness({ records: [active, record], result: { success: true, handoff_id: 'h1' } });
     assert.equal((await h.run()).status, 'retained');
     assert.deepEqual(h.calls, ['inspect', 'submit', 'inspect']);
   }
 });
 
-test('cancellation failure or no-op never erases history or signals a redirect', async () => {
+test('a file the browser finished during the handoff takes the offer back', async () => {
+  for (const record of [complete, { ...active, bytesReceived: 9, totalBytes: 9 }]) {
+    const h = harness({ records: [active, record], result: { success: true, handoff_id: 'h1' } });
+    assert.deepEqual(await h.run(), { status: 'finished', handoff: 'h1' });
+    assert.deepEqual(h.calls, ['inspect', 'submit', 'inspect']);
+  }
+  const empty = harness({ records: [active, { ...active, bytesReceived: 0, totalBytes: 0 }], result: { success: true, handoff_id: 'h1' } });
+  assert.equal((await empty.run()).status, 'offered');
+});
+
+test('cancellation failure or no-op never signals a redirect', async () => {
   const failed = harness({ cancelError: true });
   assert.equal((await failed.run()).status, 'retained');
-  assert.equal(failed.calls.includes('erase'), false);
   for (const record of [active, complete, { state: 'interrupted', error: 'NETWORK_FAILED' }, null, new Error('unavailable')]) {
     const h = harness({ records: [active, active, record] });
     assert.equal((await h.run()).status, 'retained');
@@ -74,8 +90,71 @@ test('cancellation failure or no-op never erases history or signals a redirect',
   }
 });
 
-test('a history cleanup error does not undo or retry a confirmed handoff', async () => {
-  const h = harness({ eraseError: true });
-  assert.equal((await h.run()).status, 'redirected');
-  assert.equal(h.calls.filter(x => x === 'submit').length, 1);
+// ---------------------------------------------------------------------------
+// Waiting for the desktop's decision
+// ---------------------------------------------------------------------------
+
+const held = { ...active, paused: true, startTime: 'then' };
+const record = { id: 17, startTime: 'then', handoff: 'h1', port: 1, offered: 1000, paused: true };
+
+/** A browser with one download, and a desktop that answers with `status`. */
+function review(item, status, { change = {}, options = { now: 2000 }, resumeError = false, cancelError = false, eraseError = false } = {}) {
+  const calls = [];
+  const downloads = {
+    search: async () => { if (item instanceof Error) throw item; return item ? [item] : []; },
+    resume: async (id) => { calls.push('resume ' + id); if (resumeError) throw new Error('cannot resume'); },
+    cancel: async (id) => { calls.push('cancel ' + id); if (cancelError) throw new Error('cannot cancel'); item = { ...item, ...cancelled }; },
+    erase: async ({ id }) => { calls.push('erase ' + id); if (eraseError) throw new Error('history unavailable'); },
+  };
+  const desktop = {
+    status: async () => { calls.push('status'); return status; },
+    withdraw: async () => { calls.push('withdraw'); },
+  };
+  return reviewHandoff({ ...record, ...change }, downloads, desktop, options).then((outcome) => ({ outcome, calls }));
+}
+
+test('the original is removed only after the desktop really took over', async () => {
+  assert.deepEqual(await review(held, 'accepted'), { outcome: 'accepted', calls: ['status', 'cancel 17', 'erase 17'] });
+  // A history cleanup error does not undo or repeat it.
+  assert.equal((await review(held, 'accepted', { eraseError: true })).outcome, 'accepted');
+  // The connection may have ended while paused. That entry is not ours to erase.
+  const lost = await review({ ...held, state: 'interrupted', error: 'NETWORK_FAILED' }, 'accepted');
+  assert.deepEqual(lost, { outcome: 'accepted', calls: ['status'] });
+  assert.deepEqual((await review(held, 'accepted', { cancelError: true })).calls, ['status', 'cancel 17']);
+});
+
+test('an undecided or briefly unreachable desktop changes nothing', async () => {
+  for (const status of ['pending', undefined]) {
+    assert.deepEqual(await review(held, status), { outcome: undefined, calls: ['status'] });
+  }
+  assert.deepEqual(await review(new Error('unavailable'), 'accepted'), { outcome: undefined, calls: [] });
+});
+
+test('the browser continues with a download that the desktop does not take', async () => {
+  assert.deepEqual(await review(held, 'rejected'), { outcome: 'returned', calls: ['status', 'resume 17'] });
+  assert.deepEqual(await review(held, undefined, { options: { now: 2000, unreachable: true } }), { outcome: 'returned', calls: ['status', 'resume 17'] });
+  assert.deepEqual(await review(held, 'pending', { options: { now: 1000 + HANDOFF_PATIENCE } }),
+    { outcome: 'returned', calls: ['status', 'withdraw', 'resume 17'] });
+  // Never paused, so there is nothing to continue.
+  assert.deepEqual(await review({ ...held, paused: false }, 'rejected', { change: { paused: false } }), { outcome: 'returned', calls: ['status'] });
+  // Its connection ended meanwhile.
+  const lost = { ...held, state: 'interrupted', paused: false, error: 'NETWORK_FAILED' };
+  assert.equal((await review(lost, 'rejected')).outcome, 'returned');
+  assert.equal((await review(lost, 'rejected', { resumeError: true })).outcome, 'stopped');
+});
+
+test('whatever the user does with the original in the browser is respected', async () => {
+  for (const [item, change] of [
+    [{ ...held, paused: false }],                            // continued
+    [held, { paused: false }],                               // paused by the user
+    [{ ...held, ...cancelled }], [{ ...held, ...cancelled, paused: false }],
+    [undefined],                                             // removed from the list
+    [{ ...held, startTime: 'later' }],                       // another download with this id
+  ]) assert.deepEqual(await review(item, 'accepted', { change }), { outcome: 'kept', calls: [] });
+});
+
+test('a file completed in the browser takes the offer back', async () => {
+  assert.deepEqual(await review({ ...complete, startTime: 'then' }, 'pending', { change: { paused: false } }), { outcome: 'finished', calls: ['withdraw'] });
+  // The browser saves a completely received file only when it may continue.
+  assert.deepEqual(await review({ ...held, bytesReceived: 5, totalBytes: 5 }, 'pending'), { outcome: 'finished', calls: ['withdraw', 'resume 17'] });
 });

@@ -4,12 +4,15 @@ import { canonicalYoutubeUrl, isYoutubeHost } from '../../../../shared/youtube.m
 import { handleYoutubeVerificationMessage } from '@/lib/youtube-verification';
 import { handleWebMediaCaptureMessage, setupWebMediaCapture } from '@/lib/web-media-capture';
 import { defineBackground } from 'wxt/sandbox';
-import { handoffBrowserDownload, isTransferableUrl } from '@/lib/download-handoff';
+import { handoffBrowserDownload, isTransferableUrl, type HandoffOutcome } from '@/lib/download-handoff';
+import { awaitHandoff, resumeHandoffs } from '@/lib/pending-handoffs';
+import { requestableAddress, trackFormDownloads } from '@/lib/form-downloads';
+import { getCookiesForUrl, type BrowserSession } from '@/lib/session-cookies';
 import { getDlmanClient, resetDlmanClient } from '@/lib/api-client';
 import type { WsEvent } from '@/lib/api-client';
 import { settingsStorage, disabledSitesStorage } from '@/lib/storage';
-import { isDownloadableUrl, extractFilename } from '@/lib/utils';
-import type { ExtensionSettings } from '@/types';
+import { isDownloadableUrl, matchesPatterns, extractFilename } from '@/lib/utils';
+import type { BatchLink, ExtensionSettings, ShowDialogResponse } from '@/types';
 import type { MediaDownloadRequest, DetectedMedia } from '@/lib/media-types';
 
 export default defineBackground(() => {
@@ -60,9 +63,6 @@ export default defineBackground(() => {
     // Try to connect to DLMan
     await connectToDlman();
 
-    // Set up webRequest-based stream detection
-    setupStreamDetection();
-
     // Update badge
     updateBadge();
   }
@@ -74,12 +74,16 @@ export default defineBackground(() => {
   function setupReconnectAlarm() {
     // Create alarm that fires every 30 seconds
     browser.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  }
 
+  function setupAlarmListener() {
     browser.alarms.onAlarm.addListener(async (alarm) => {
       if (alarm.name !== RECONNECT_ALARM) return;
+      void resumeHandoffs(reportHandoff);
 
       // Only reconnect if enabled and currently disconnected
-      if (!currentSettings?.enabled || connectionStatus === 'connected') return;
+      const settings = currentSettings ?? await initialSettings;
+      if (!settings.enabled || connectionStatus === 'connected') return;
 
       console.log('[DLMan] Alarm: attempting reconnection...');
       await connectToDlman();
@@ -145,8 +149,14 @@ export default defineBackground(() => {
     });
   }
 
+  /** An event may wake the worker before its settings are loaded. */
+  async function desktopClient() {
+    return configuredClient((currentSettings ?? await initialSettings).port);
+  }
+
   async function connectToDlman() {
-    if (!currentSettings?.enabled) {
+    const settings = currentSettings ?? await initialSettings;
+    if (!settings.enabled) {
       connectionStatus = 'disconnected';
       updateBadge();
       return;
@@ -155,7 +165,7 @@ export default defineBackground(() => {
     connectionStatus = 'connecting';
     updateBadge();
 
-    const client = configuredClient(currentSettings.port);
+    const client = configuredClient(settings.port);
 
     // First check if the app is even running
     const isRunning = await client.ping();
@@ -225,29 +235,23 @@ export default defineBackground(() => {
   }
 
   browser.contextMenus.onClicked.addListener(async (info, tab) => {
+    const session = sessionOf(tab);
     switch (info.menuItemId) {
-      case 'download-with-dlman':
-        if (info.linkUrl) {
-          await handleDownload(info.linkUrl, tab?.url);
-          if (tab?.id) {
-            browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: 1 }).catch(() => {});
-          }
-        } else if (info.srcUrl) {
-          await handleDownload(info.srcUrl, tab?.url);
-          if (tab?.id) {
-            browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: 1 }).catch(() => {});
-          }
-        }
+      case 'download-with-dlman': {
+        const url = info.linkUrl || info.srcUrl;
+        if (url && await handleDownload({ ...session, url }) === 'sent') showToast(tab?.id, 1);
         break;
+      }
 
       case 'download-video-dlman':
         if (tab?.url && isYoutubeHost(tab.url)) {
           const canonical = canonicalYoutubeUrl(tab.url);
-          if (canonical) await handleDownload(canonical);
+          if (canonical) await handleDownload({ url: canonical });
           return;
         }
         // Ask content script for the detected video near the click point
         if (tab?.id) {
+          let request: MediaDownloadRequest | undefined;
           try {
             // Read stored right-click coordinates from content script
             const stored = await browser.storage.local.get('lastRightClick') as { lastRightClick?: { x: number; y: number } };
@@ -259,38 +263,19 @@ export default defineBackground(() => {
               x,
               y,
             }, { frameId: info.frameId ?? 0 }) as { request?: MediaDownloadRequest };
-            if (resp?.request) {
-              const client = getDlmanClient();
-              const isAvailable = await client.ping();
-              if (isAvailable) {
-                const request = resp.request;
-                if (request.media.protocol === 'webpage' && request.inspection_id && request.web_media_selection) {
-                  await client.downloadWebMedia({ url: request.media.extraction_url || request.media.page_url,
-                    inspection_id: request.inspection_id, selection: request.web_media_selection });
-                } else if (request.media.protocol !== 'webpage') await client.downloadMedia(request);
-              } else if (resp.request.media.protocol === 'direct') {
-                await handleDownload(
-                  resp.request.media.master_url,
-                  resp.request.media.referrer,
-                  resp.request.media.filename || undefined,
-                );
-              }
-              browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: 1 }).catch(() => {});
-            } else {
-              // No detected media — try srcUrl if it's a real media URL
-              // (skip blob:, data:, and page URLs which are useless)
-              const src = info.srcUrl;
-              if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !src.startsWith('http://www.') && !src.startsWith('https://www.') && /\.(mp4|webm|m3u8|mpd|mkv|mov|m4v|flv)/i.test(src)) {
-                await handleDownload(src, tab.url);
-                browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: 1 }).catch(() => {});
-              }
-            }
-          } catch {
-            // Content script not ready — fall back to srcUrl only if it's a media URL
+            request = resp?.request;
+          } catch { /* Content script not ready */ }
+          if (request) {
+            const result = await sendMedia(request, session)
+              .catch((error: Error) => ({ success: false, sent: false, error: error.message }));
+            if (result.sent) showToast(tab.id, 1);
+            else if (!result.success) notify('DLMan Error', result.error || 'Failed to send the video to DLMan');
+          } else {
+            // No detected media — try srcUrl if it's a real media URL
+            // (skip blob:, data:, and page URLs which are useless)
             const src = info.srcUrl;
-            if (src && !src.startsWith('blob:') && !src.startsWith('data:') && /\.(mp4|webm|m3u8|mpd|mkv|mov|m4v|flv)/i.test(src)) {
-              await handleDownload(src, tab?.url);
-            }
+            if (src && isTransferableUrl(src) && /\.(mp4|webm|m3u8|mpd|mkv|mov|m4v|flv)/i.test(src)
+              && await handleDownload({ ...session, url: src }) === 'sent') showToast(tab.id, 1);
           }
         }
         break;
@@ -298,22 +283,12 @@ export default defineBackground(() => {
       case 'download-selected-links':
         if (tab?.id) {
           try {
-            const response = await browser.tabs.sendMessage(tab.id, { type: 'get-selected-links' }) as { links?: string[] };
+            // Only the frame that was clicked has the selection.
+            const response = await browser.tabs.sendMessage(tab.id, { type: 'get-selected-links' },
+              { frameId: info.frameId ?? 0 }) as { links?: string[] };
             const links = response?.links || [];
-            if (links.length === 0) {
-              browser.notifications.create({
-                type: 'basic',
-                iconUrl: 'icon/128.png',
-                title: 'DLMan',
-                message: 'No links found in selection',
-              });
-            } else if (links.length === 1) {
-              await handleDownload(links[0], tab.url);
-              browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: 1 }).catch(() => {});
-            } else {
-              await handleBatchDownload(links, tab.url);
-              browser.tabs.sendMessage(tab.id, { type: 'show-toast', count: links.length }).catch(() => {});
-            }
+            if (links.length === 0) notify('DLMan', 'No links found in selection');
+            else await sendLinks(tab.id, links.map((url) => ({ url, referrer: info.frameUrl || tab.url })), session);
           } catch (error) {
             console.error('[DLMan] Failed to get selected links:', error);
           }
@@ -322,7 +297,9 @@ export default defineBackground(() => {
 
       case 'download-all-links':
         if (tab?.id) {
-          browser.tabs.sendMessage(tab.id, { type: 'get-all-links' });
+          // Each frame answers with its own links.
+          collectLinks(tab.id, [], session);
+          browser.tabs.sendMessage(tab.id, { type: 'get-all-links' }).catch(() => {});
         }
         break;
 
@@ -356,12 +333,19 @@ export default defineBackground(() => {
 
   const DOWNLOADABLE_MIME_TYPES = [
     'application/zip',
+    'application/x-zip-compressed',
+    'application/vnd.rar',
     'application/x-rar-compressed',
     'application/x-7z-compressed',
     'application/x-tar',
     'application/gzip',
     'application/x-bzip2',
+    'application/x-xz',
     'application/octet-stream',
+    'binary/octet-stream',
+    'application/force-download',
+    'application/x-download',
+    'application/vnd.android.package-archive',
     'application/x-msdownload',
     'application/x-msi',
     'application/x-apple-diskimage',
@@ -394,30 +378,63 @@ export default defineBackground(() => {
     );
   }
 
+  /** The browser reports a full path, which is of no use to the desktop. */
+  const browserFilename = (item: BrowserDownload) => item.filename?.split(/[\\/]/).pop() || undefined;
+
+  function shouldIntercept(item: BrowserDownload, patterns: string[]): boolean {
+    // Options promises that without patterns all downloads are intercepted.
+    if (patterns.length === 0) return !/^(text\/html|application\/xhtml\+xml)\b/i.test(item.mime || '');
+    return isDownloadableMimeType(item.mime)
+      || [item.url, item.finalUrl].some((url) => !!url && isDownloadableUrl(url, patterns))
+      || matchesPatterns(browserFilename(item) || '', patterns);
+  }
+
+  /** Browsers settle the file name only shortly after announcing a download. */
+  async function withFilename(item: BrowserDownload): Promise<BrowserDownload> {
+    for (const delay of [0, 200]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      const [latest] = await browser.downloads.search({ id: item.id }).catch(() => []);
+      if (latest?.filename) return { ...item, ...latest };
+    }
+    return item;
+  }
+
+  function reportHandoff(outcome: HandoffOutcome) {
+    if (outcome === 'stopped') {
+      notify('Download stopped', 'DLMan did not take this download and the browser could not continue it. Retry it in the browser\'s downloads list.');
+    } else if (outcome === 'returned' && currentSettings?.showNotifications) {
+      notify('DLMan', 'DLMan did not take this download, so your browser continues with it.');
+    }
+  }
+
   function setupDownloadInterception() {
-    browser.downloads.onCreated.addListener(async (downloadItem) => {
+    browser.downloads.onCreated.addListener(async (created) => {
       const settings = currentSettings ?? await initialSettings;
+      let downloadItem: BrowserDownload = created;
       if (!settings.enabled || !settings.autoIntercept || downloadItem.byExtensionId === browser.runtime.id) {
         return;
       }
+      // DLMan keeps addresses and cookies, so private downloads stay private.
+      if (downloadItem.incognito) return;
 
-      const url = downloadItem.url;
-      if (!isTransferableUrl(url)) return;
-      const matchesPattern = isDownloadableUrl(url, settings.interceptPatterns);
-      const matchesMimeType = isDownloadableMimeType(downloadItem.mime);
-
-      if (!matchesPattern && !matchesMimeType) {
-        return;
+      if (!isTransferableUrl(downloadItem.url)) return;
+      if (!shouldIntercept(downloadItem, settings.interceptPatterns)) {
+        if (downloadItem.filename) return;
+        downloadItem = await withFilename(downloadItem);
+        if (!shouldIntercept(downloadItem, settings.interceptPatterns)) return;
       }
 
       // Check if site is disabled
       try {
-        const hostname = new URL(downloadItem.referrer || url).hostname;
+        const hostname = new URL(downloadItem.referrer || downloadItem.url).hostname;
         const isDisabled = await disabledSitesStorage.isDisabled(hostname);
         if (isDisabled) return;
       } catch {
         return; // Unreadable site policy: leave the original alone.
       }
+
+      const url = await requestableAddress(downloadItem.url, downloadItem.finalUrl || undefined);
+      if (!url) return;
 
       // A cold-worker download may arrive before the WebSocket initializes.
       const client = configuredClient(settings.port);
@@ -428,25 +445,26 @@ export default defineBackground(() => {
           console.log('[DLMan] App not running, using browser download');
           return;
         }
-        browser.notifications.create({
-          type: 'basic',
-          iconUrl: 'icon/128.png',
-          title: 'DLMan Not Running',
-          message: 'Start DLMan to intercept downloads',
-        });
+        notify('DLMan Not Running', 'Start DLMan to intercept downloads');
         return;
       }
 
       const result = await handoffBrowserDownload(downloadItem.id, browser.downloads, () =>
-        submitToDesktop(client, url, downloadItem.referrer, downloadItem.filename)
+        submitToDesktop(client, {
+          url, referrer: downloadItem.referrer || undefined, storeId: downloadItem.cookieStoreId, received: downloadItem,
+        })
       );
-      if (result.status === 'redirected') {
+      if (result.status === 'offered') {
         showToastInTab(1);
+        const { handoff, startTime } = result;
+        await awaitHandoff({ id: downloadItem.id, startTime, handoff, port: settings.port }, reportHandoff);
+      } else if (result.status === 'redirected') {
+        showToastInTab(1);
+      } else if (result.status === 'finished') {
+        // The browser was faster: do not ask to download the file again.
+        if (result.handoff) await client.withdrawHandoff(result.handoff);
       } else if (result.status === 'failed') {
-        browser.notifications.create({
-          type: 'basic', iconUrl: 'icon/128.png', title: 'DLMan could not take over',
-          message: 'Your original download was left in the browser.',
-        });
+        notify('DLMan could not take over', 'Your original download was left in the browser.');
       }
     });
   }
@@ -493,12 +511,16 @@ export default defineBackground(() => {
     browser.tabs.onUpdated.addListener((tabId, info) => { if (info.status === 'loading') clearTab(tabId); });
     browser.webRequest.onHeadersReceived.addListener((details) => {
       if (details.tabId < 0 || details.frameId < 0 || (details.statusCode !== 304 && (details.statusCode < 200 || details.statusCode >= 300))) return;
-      if (!currentSettings?.enabled) return;
       const mime = details.responseHeaders?.find((header) => header.name.toLowerCase() === 'content-type')?.value;
       const candidate = classifyMediaCandidate({ url: details.url, mime });
       if (!candidate) return;
       const documentId = (details as typeof details & { documentId?: string }).documentId;
-      notifyContentScript(details.tabId, details.frameId, { ...candidate, documentId });
+      const report = (settings: ExtensionSettings) => {
+        if (settings.enabled) notifyContentScript(details.tabId, details.frameId, { ...candidate, documentId });
+      };
+      // This response may be what wakes the worker, before its settings are loaded.
+      if (currentSettings) report(currentSettings);
+      else void initialSettings.then(report);
     }, { urls: ['<all_urls>'] }, ['responseHeaders']);
   }
 
@@ -512,67 +534,99 @@ export default defineBackground(() => {
   function showToastInTab(count: number) {
     // Get the active tab and send a toast message
     browser.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
-      const tabId = tabs[0]?.id;
-      if (tabId) {
-        browser.tabs.sendMessage(tabId, { type: 'show-toast', count }).catch(() => {});
-      }
+      showToast(tabs[0]?.id, count);
     }).catch(() => {});
   }
 
-  /**
-   * Read browser cookies for a URL's domain and format as HTTP Cookie header.
-   * Returns `name1=value1; name2=value2` string, or undefined if no cookies.
-   */
-  async function getCookiesForUrl(url: string): Promise<string | undefined> {
-    try {
-      const cookies = await browser.cookies.getAll({ url });
-      if (!cookies || cookies.length === 0) return undefined;
-
-      // Format as standard HTTP Cookie header
-      const cookieStr = cookies
-        .map((c) => `${c.name}=${c.value}`)
-        .join('; ');
-
-      return cookieStr || undefined;
-    } catch {
-      console.error('[DLMan] Failed to read browser cookies.');
-      return undefined;
-    }
+  /** Embedded frames must not repeat the message. */
+  function showToast(tabId: number | undefined, count: number) {
+    if (tabId) browser.tabs.sendMessage(tabId, { type: 'show-toast', count }, { frameId: 0 }).catch(() => {});
   }
 
-  async function handleDownload(url: string, referrer?: string, suggestedFilename?: string) {
-    const client = getDlmanClient();
+  function notify(title: string, message: string) {
+    browser.notifications.create({ type: 'basic', iconUrl: 'icon/128.png', title, message });
+  }
+
+  /** What Firefox adds to the common download and tab details. */
+  type BrowserDownload = Awaited<ReturnType<typeof browser.downloads.search>>[number] & { cookieStoreId?: string; finalUrl?: string };
+  type SessionTab = { url?: string; incognito?: boolean; cookieStoreId?: string };
+  const sessionOf = (tab?: SessionTab): BrowserSession =>
+    ({ referrer: tab?.url, storeId: tab?.cookieStoreId, incognito: tab?.incognito });
+
+  interface DownloadSource extends BrowserSession {
+    url: string;
+    /** The browser's own download of this address */
+    received?: BrowserDownload;
+  }
+  /** `browser`: DLMan is not running, so the browser downloads the file. */
+  type SendResult = 'sent' | 'browser' | 'failed';
+
+  /** Whether the browser downloads the files itself, if the user allows that. */
+  async function downloadInBrowser(urls: string[]): Promise<boolean> {
+    if (!(currentSettings ?? await initialSettings).fallbackToBrowser) return false;
+    const started = await Promise.allSettled(urls.map((url) => browser.downloads.download({ url })));
+    return started.some(({ status }) => status === 'fulfilled');
+  }
+
+  async function sendWithoutDesktop(urls: string[]): Promise<SendResult> {
+    if (await downloadInBrowser(urls)) return 'browser';
+    notify('DLMan Not Running', 'Please start DLMan to download files');
+    return 'failed';
+  }
+
+  async function handleDownload(source: DownloadSource): Promise<SendResult> {
+    const client = await desktopClient();
 
     // Check if DLMan is available
-    const isAvailable = await client.ping();
-    if (!isAvailable) {
-      if (currentSettings?.fallbackToBrowser) {
-        browser.downloads.download({ url });
-        return;
-      }
-      browser.notifications.create({
-        type: 'basic',
-        iconUrl: 'icon/128.png',
-        title: 'DLMan Not Running',
-        message: 'Please start DLMan to download files',
-      });
-      return;
+    if (!await client.ping()) return sendWithoutDesktop([source.url]);
+
+    const result = await submitToDesktop(client, source);
+    if (result.success) return 'sent';
+    notify('DLMan Error', result.error || 'Failed to send download to DLMan');
+    return 'failed';
+  }
+
+  /** Send detected media; `sent` tells whether the desktop app has it. */
+  async function sendMedia(
+    request: MediaDownloadRequest, session: BrowserSession,
+  ): Promise<{ success: boolean; sent: boolean; error?: string }> {
+    const { media } = request;
+    const client = await desktopClient();
+    if (!await client.ping()) {
+      // Fallback: the browser can download direct media itself
+      const success = media.protocol === 'direct' && await downloadInBrowser([media.master_url]);
+      return { success, sent: false, error: success ? undefined : 'DLMan is not running' };
     }
 
-    const result = await submitToDesktop(client, url, referrer, suggestedFilename);
-    if (!result.success) {
-      browser.notifications.create({
-        type: 'basic', iconUrl: 'icon/128.png', title: 'DLMan Error',
-        message: result.error || 'Failed to send download to DLMan',
-      });
+    let result: { success: boolean; error?: string };
+    if (media.protocol === 'webpage') {
+      // Webpage selections stay separate from raw direct/HLS/DASH protocols.
+      if (!request.inspection_id || !request.web_media_selection) {
+        return { success: false, sent: false, error: 'Select a video quality first.' };
+      }
+      result = await client.downloadWebMedia({ url: media.extraction_url || media.page_url,
+        inspection_id: request.inspection_id, selection: request.web_media_selection });
+    } else {
+      // The address that the desktop requests first decides about the cookies.
+      const variant = media.protocol === 'direct' && request.variant_index != null
+        ? media.variants[request.variant_index] : undefined;
+      const cookies = await getCookiesForUrl(variant?.url || media.master_url,
+        { ...session, referrer: media.referrer || session.referrer });
+      result = await client.downloadMedia({ ...request, user_agent: navigator.userAgent, media: { ...media, cookies } });
     }
+    return { success: result.success, sent: result.success, error: result.error };
   }
 
   async function submitToDesktop(
-    client: ReturnType<typeof getDlmanClient>, url: string, referrer?: string, suggestedFilename?: string,
-  ) {
+    client: ReturnType<typeof getDlmanClient>, source: DownloadSource,
+  ): Promise<ShowDialogResponse> {
+    const { url } = source;
+    const referrer = source.referrer || undefined;
     // Read browser cookies for this domain — enables session-authenticated downloads
-    const cookies = isYoutubeHost(url) ? undefined : await getCookiesForUrl(url);
+    const cookies = await getCookiesForUrl(url, source);
+    const user_agent = navigator.userAgent;
+    const received = source.received && await withFilename(source.received);
+    const filename = received && browserFilename(received);
 
     // Auto-detect HLS/DASH streaming URLs and route through the media pipeline
     // so the desktop app receives full media context (protocol, page title, etc.)
@@ -589,6 +643,7 @@ export default defineBackground(() => {
       } catch { /* ignore */ }
 
       return client.downloadMedia({
+        user_agent,
         media: {
           id: `manual-${Date.now()}`,
           page_url: referrer || '',
@@ -596,57 +651,74 @@ export default defineBackground(() => {
           master_url: url,
           protocol: isHls ? 'hls' : 'dash',
           variants: [],
-          filename: suggestedFilename || undefined,
-          cookies: cookies || undefined,
-          referrer: referrer || undefined,
+          filename,
+          cookies,
+          referrer,
         },
         variant_index: undefined,
+      });
+    }
+
+    if (received) {
+      // The redirects may have ended at another origin, with its own cookies.
+      const final_url = received.finalUrl && received.finalUrl !== url ? received.finalUrl : undefined;
+      const final_cookies = final_url && new URL(final_url).origin !== new URL(url).origin
+        ? await getCookiesForUrl(final_url, source) : undefined;
+      return client.showDialog({
+        url, filename, referrer, cookies, user_agent, final_url, final_cookies, is_file: true,
+        size: received.totalBytes > 0 ? received.totalBytes : undefined,
       });
     }
 
     // Regular file — open the download dialog in the desktop app
     return client.showDialog({
       url,
-      filename: suggestedFilename || extractFilename(url),
+      filename: extractFilename(url),
       referrer,
       cookies,
+      user_agent,
     });
   }
 
   /**
    * Handle bulk download — sends all URLs to the desktop app's batch dialog.
    */
-  async function handleBatchDownload(urls: string[], referrer?: string) {
-    const client = getDlmanClient();
+  async function handleBatchDownload(links: BatchLink[], session: BrowserSession): Promise<SendResult> {
+    const client = await desktopClient();
+    const urls = links.map(({ url }) => url);
+    if (!await client.ping()) return sendWithoutDesktop(urls);
 
-    const isAvailable = await client.ping();
-    if (!isAvailable) {
-      if (currentSettings?.fallbackToBrowser) {
-        // Fallback: download each one via browser
-        for (const url of urls) {
-          browser.downloads.download({ url });
-        }
-        return;
-      }
-      browser.notifications.create({
-        type: 'basic',
-        iconUrl: 'icon/128.png',
-        title: 'DLMan Not Running',
-        message: 'Please start DLMan to download files',
-      });
-      return;
-    }
+    // Each link gets its own cookies, up to what the desktop accepts at once.
+    let room = 16 * 1024 * 1024;
+    const items = await Promise.all(links.map(async (link) => {
+      const cookies = await getCookiesForUrl(link.url, { ...session, referrer: link.referrer || session.referrer });
+      return { ...link, cookies: (room -= cookies?.length ?? 0) >= 0 ? cookies : undefined };
+    }));
+    const result = await client.showBatchDialog({ urls, referrer: session.referrer, items, user_agent: navigator.userAgent });
+    if (result.success) return 'sent';
+    notify('DLMan Error', result.error || 'Failed to open batch download dialog');
+    return 'failed';
+  }
 
-    const result = await client.showBatchDialog({ urls, referrer });
+  async function sendLinks(tabId: number, links: BatchLink[], session: BrowserSession) {
+    const result = links.length === 1 ? await handleDownload({ ...session, ...links[0] }) : await handleBatchDownload(links, session);
+    if (result === 'sent') showToast(tabId, links.length);
+  }
 
-    if (!result.success) {
-      browser.notifications.create({
-        type: 'basic',
-        iconUrl: 'icon/128.png',
-        title: 'DLMan Error',
-        message: result.error || 'Failed to open batch download dialog',
-      });
-    }
+  // Every frame of a page sends its own links, but they belong in one dialog.
+  const collected = new Map<number, { links: Map<string, BatchLink>; timer: ReturnType<typeof setTimeout> }>();
+
+  function collectLinks(tabId: number, found: BatchLink[], session: BrowserSession) {
+    const collection = collected.get(tabId);
+    clearTimeout(collection?.timer);
+    const links = collection?.links ?? new Map<string, BatchLink>();
+    for (const link of found) if (!links.has(link.url)) links.set(link.url, link);
+    const timer = setTimeout(() => {
+      collected.delete(tabId);
+      if (links.size === 0) notify('DLMan', 'No downloadable links found on this page');
+      else void sendLinks(tabId, [...links.values()], session);
+    }, 400);
+    collected.set(tabId, { links, timer });
   }
 
   // ============================================================================
@@ -708,9 +780,8 @@ export default defineBackground(() => {
         return true;
       case 'get-status':
         (async () => {
-          const client = getDlmanClient({
-            port: currentSettings?.port || 7899,
-          });
+          const settings = currentSettings ?? await initialSettings;
+          const client = configuredClient(settings.port);
           const isAvailable = await client.ping();
 
           // Sync connection status based on actual reachability
@@ -723,7 +794,7 @@ export default defineBackground(() => {
           }
 
           sendResponse({
-            enabled: currentSettings?.enabled,
+            enabled: settings.enabled,
             connected: isAvailable,
             connectionStatus: isAvailable ? 'connected' : connectionStatus,
           });
@@ -733,7 +804,7 @@ export default defineBackground(() => {
       case 'add-download':
         (async () => {
           try {
-            const client = getDlmanClient();
+            const client = await desktopClient();
             const isAvailable = await client.ping();
 
             if (!isAvailable) {
@@ -742,10 +813,7 @@ export default defineBackground(() => {
             }
 
             // Open dialog in the desktop app (never auto-start)
-            const result = await client.showDialog({
-              url: msg.url || '',
-              referrer: msg.referrer,
-            });
+            const result = await submitToDesktop(client, { url: msg.url || '', referrer: msg.referrer });
 
             sendResponse({
               success: result.success,
@@ -766,13 +834,11 @@ export default defineBackground(() => {
 
       case 'all-links':
         // Handle links from content script — open batch dialog
-        if (msg.links && Array.isArray(msg.links) && msg.links.length > 0) {
-          handleBatchDownload(msg.links, sender.tab?.url).then(() => {
-            if (sender.tab?.id) {
-              browser.tabs.sendMessage(sender.tab.id, { type: 'show-toast', count: msg.links!.length }).catch(() => {});
-            }
-          });
+        if (Array.isArray(msg.links) && sender.tab?.id) {
+          const referrer = sender.url || sender.tab.url;
+          collectLinks(sender.tab.id, msg.links.map((url) => ({ url, referrer })), sessionOf(sender.tab));
         }
+        sendResponse({ ok: true });
         return true;
 
       // ==================================================================
@@ -809,7 +875,7 @@ export default defineBackground(() => {
       case 'youtube-inspection':
         (async () => {
           try {
-            const client = getDlmanClient();
+            const client = await desktopClient();
             const result = msg.type === 'youtube-inspect'
               ? await client.inspectYoutube(msg.url || '')
               : await client.youtubeInspection(msg.inspection_id || '');
@@ -850,35 +916,7 @@ export default defineBackground(() => {
             return;
           }
           try {
-            const client = getDlmanClient();
-            const isAvailable = await client.ping();
-            if (!isAvailable) {
-              // Fallback: for direct media, try opening as a regular download dialog
-              if (msg.request.media.protocol === 'direct') {
-                await handleDownload(
-                  msg.request.media.master_url,
-                  msg.request.media.referrer,
-                  msg.request.media.filename || undefined,
-                );
-                sendResponse({ success: true });
-              } else {
-                sendResponse({ success: false, error: 'DLMan is not running' });
-              }
-              return;
-            }
-
-            // Webpage selections stay separate from raw direct/HLS/DASH protocols.
-            if (msg.request.media.protocol === 'webpage' && (!msg.request.inspection_id || !msg.request.web_media_selection)) {
-              sendResponse({ success: false, error: 'Select a video quality first.' }); return;
-            }
-            const result = msg.request.media.protocol === 'webpage'
-              ? await client.downloadWebMedia({ url: msg.request.media.extraction_url || msg.request.media.page_url,
-                  inspection_id: msg.request.inspection_id!, selection: msg.request.web_media_selection! })
-              : await client.downloadMedia(msg.request);
-            sendResponse({
-              success: result.success,
-              error: result.error,
-            });
+            sendResponse(await sendMedia(msg.request, sessionOf(sender.tab)));
           } catch (error) {
             sendResponse({ success: false, error: (error as Error).message });
           }
@@ -893,6 +931,10 @@ export default defineBackground(() => {
   // Register synchronously so a download that wakes the MV3 worker is not
   // missed while the menus and the desktop connection are being initialized.
   const initialSettings = settingsStorage.get();
+  trackFormDownloads();
   setupDownloadInterception();
+  setupStreamDetection();
+  setupAlarmListener();
+  void resumeHandoffs(reportHandoff);
   init();
 });
