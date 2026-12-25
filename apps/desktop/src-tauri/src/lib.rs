@@ -5,6 +5,7 @@
 mod autostart;
 mod checksum;
 mod app_updates;
+mod browser_connection;
 mod browser_server;
 mod commands;
 mod log_forward;
@@ -17,7 +18,18 @@ mod window_icons;
 
 use state::AppState;
 use tauri::{Listener, Manager};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+/// Act on `dlman://` links from the browser extension.
+fn open_links(app: &tauri::AppHandle, links: &[String]) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    for url in links.iter().filter_map(|link| window_manager::add_download_link(link)) {
+        if let Err(error) = state.window_manager.show_add_download_popup(app, url) {
+            tracing::warn!(%error, "Could not open the new download dialog");
+        }
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -57,6 +69,13 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init())
         // .plugin(tauri_plugin_drag::init()) // DISABLED: Causes crash on macOS
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) && webview.label() == "main" {
+                if let Some(state) = webview.try_state::<AppState>() {
+                    state.window_manager.page_loading();
+                }
+            }
+        })
         .setup(|app| {
             // Enable forwarding Rust logs to the frontend Dev Console.
             log_forward::set_app_handle(app.handle().clone());
@@ -99,6 +118,9 @@ pub fn run() {
                     // Start browser integration server
                     state.start_browser_server(app.handle().clone());
                     
+                    // Continue what the last run left unfinished
+                    state.start_automation();
+                    
                     app.manage(state);
                     tracing::info!("DLMan initialized successfully");
                 }
@@ -113,33 +135,14 @@ pub fn run() {
             // The deep-link plugin emits events that we listen for
             let app_handle = app.handle().clone();
             app.listen("deep-link://new-url", move |event| {
-                let urls = window_manager::deep_link_urls(event.payload());
-                for url in urls {
-                    if let Some(path) = url.strip_prefix("dlman://") {
-                        // Parse URL to extract action
-                        if path.starts_with("add-download") {
-                            // Extract download URL from query params if present
-                            let download_url = if let Some(query_start) = path.find('?') {
-                                let query = &path[query_start + 1..];
-                                query
-                                    .split('&')
-                                    .find(|param| param.starts_with("url="))
-                                    .and_then(|param| {
-                                        let encoded = param.strip_prefix("url=")?;
-                                        urlencoding::decode(encoded).ok().map(|s| s.to_string())
-                                    })
-                            } else {
-                                None
-                            };
-
-                            // Show add download popup
-                            if let Some(state) = app_handle.try_state::<AppState>() {
-                                let _ = state.window_manager.show_add_download_popup(&app_handle, download_url);
-                            }
-                        }
-                    }
-                }
+                open_links(&app_handle, &window_manager::deep_link_urls(event.payload()));
             });
+            // The link that started the application was announced before this
+            // listener existed.
+            if let Ok(Some(links)) = app.deep_link().get_current() {
+                let links: Vec<String> = links.iter().map(|link| link.to_string()).collect();
+                open_links(app.handle(), &links);
+            }
 
             Ok(())
         })
@@ -153,6 +156,8 @@ pub fn run() {
             commands::add_downloads_batch,
             commands::pause_download,
             commands::resume_download,
+            commands::resume_downloads,
+            commands::move_downloads,
             commands::begin_download_refresh,
             commands::refresh_download_address,
             commands::cancel_download_refresh,
@@ -187,6 +192,7 @@ pub fn run() {
             // Settings commands
             commands::get_settings,
             commands::update_settings,
+            commands::get_browser_server_status,
             // Credentials commands
             commands::get_credentials,
             commands::add_credential,
@@ -211,6 +217,7 @@ pub fn run() {
             checksum::verify_download_checksum,
             // Window commands
             commands::show_add_download_popup,
+            commands::take_pending_dialogs,
             // Dev commands
             commands::open_devtools,
             commands::clear_all_downloads,
@@ -223,7 +230,8 @@ pub fn run() {
                     tauri::async_runtime::block_on(async {
                         let core = state.core.read().await.clone();
                         if let Some(core) = core {
-                            let _ = core.pause_all_downloads().await;
+                            // Recorded, so that the next start continues them.
+                            let _ = core.shutdown().await;
                             core.web_media.shutdown().await;
                             core.youtube.shutdown().await;
                         }

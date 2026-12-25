@@ -1,11 +1,13 @@
 //! Application state management
 
+use crate::browser_connection::{BrowserConnection, BrowserServerStatus};
 use crate::browser_server::BrowserServer;
 use crate::window_manager::WindowManager;
 use dlman_core::DlmanCore;
 use dlman_types::CoreEvent;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 
@@ -13,6 +15,7 @@ use tokio::sync::RwLock;
 pub struct AppState {
     pub core: Arc<RwLock<Option<DlmanCore>>>,
     pub window_manager: Arc<WindowManager>,
+    browser: Arc<BrowserConnection>,
     #[allow(dead_code)]
     pub data_dir: PathBuf,
 }
@@ -24,28 +27,63 @@ impl AppState {
         Ok(Self {
             core: Arc::new(RwLock::new(Some(core))),
             window_manager: Arc::new(WindowManager::new()),
+            browser: Arc::default(),
             data_dir,
         })
     }
 
-    /// Start the browser integration server
+    /// Start the browser integration server, and keep it on the port in the
+    /// settings: a port that is taken now may become free later.
     pub fn start_browser_server(&self, app_handle: AppHandle) {
         let core = self.core.clone();
+        let browser = self.browser.clone();
         
         tauri::async_runtime::spawn(async move {
-            let guard = core.read().await;
-            if let Some(core) = guard.as_ref() {
-                let settings = core.get_settings().await;
-                let port = settings.browser_integration_port;
-                let core_clone = core.clone();
-                drop(guard); // Release lock before starting server
-                
-                let mut server = BrowserServer::new(core_clone, app_handle, port);
-                if let Err(e) = server.start().await {
-                    tracing::error!("Failed to start browser integration server: {}", e);
+            let Some(core) = core.read().await.clone() else { return };
+            let mut reported = None;
+            loop {
+                {
+                    let _changing = browser.changing.lock().await;
+                    let port = core.get_settings().await.browser_integration_port;
+                    let error = serve_browser(&browser, &core, &app_handle, port).await.err();
+                    // Once is enough while nothing changes.
+                    if error != reported {
+                        if let Some(error) = &error {
+                            tracing::error!("Failed to start browser integration server: {}", error);
+                        }
+                        reported = error;
+                    }
                 }
+                tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
+    }
+
+    /// Save new settings. A changed browser port is taken into use first: if
+    /// that fails nothing is saved, and the current connection stays.
+    pub async fn save_settings(&self, app_handle: &AppHandle, settings: dlman_types::Settings) -> Result<(), String> {
+        let core = self.with_core_async(|core| async move { Ok(core) }).await?;
+        let _changing = self.browser.changing.lock().await;
+        let previous = core.get_settings().await.browser_integration_port;
+        let port = settings.browser_integration_port;
+        if port != previous {
+            serve_browser(&self.browser, &core, app_handle, port).await?;
+        }
+        let saved = crate::autostart::save(app_handle, &core, settings).await;
+        if saved.is_err() && port != previous {
+            if let Err(error) = serve_browser(&self.browser, &core, app_handle, previous).await {
+                tracing::warn!(%error, "Could not return to the previous browser integration port");
+            }
+        }
+        saved.map_err(|error| error.to_string())
+    }
+
+    /// Whether the browser extension can connect, and on which port.
+    pub async fn browser_server_status(&self) -> Result<BrowserServerStatus, String> {
+        let port = self
+            .with_core_async(|core| async move { Ok(core.get_settings().await.browser_integration_port) })
+            .await?;
+        Ok(self.browser.status(port))
     }
 
     /// Start forwarding core events to the Tauri frontend
@@ -173,6 +211,8 @@ impl AppState {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!("Event receiver lagged by {} messages", n);
+                            // The lists on screen may miss changes: have them loaded again.
+                            let _ = app_handle.emit("core-events-lost", n);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             tracing::info!("Event channel closed, stopping forwarding");
@@ -180,6 +220,17 @@ impl AppState {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    /// Continue interrupted downloads and follow the queue schedules.
+    pub fn start_automation(&self) {
+        let core = self.core.clone();
+        tauri::async_runtime::spawn(async move {
+            let core = core.read().await.clone();
+            if let Some(core) = core {
+                core.start_automation().await;
             }
         });
     }
@@ -207,4 +258,20 @@ impl AppState {
             None => Err("Core not initialized".to_string()),
         }
     }
+}
+
+async fn serve_browser(
+    browser: &BrowserConnection,
+    core: &DlmanCore,
+    app_handle: &AppHandle,
+    port: u16,
+) -> Result<(), String> {
+    let (core, app_handle) = (core.clone(), app_handle.clone());
+    browser
+        .listen_on(port, move |port| async move {
+            if let Err(e) = BrowserServer::new(core, app_handle, port).start().await {
+                tracing::error!("Browser integration server stopped: {}", e);
+            }
+        })
+        .await
 }

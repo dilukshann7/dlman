@@ -9,6 +9,9 @@
 //! - No deep links, no protocol handlers — just direct HTTP calls
 //! - Extension sends URLs → server emits Tauri events → frontend opens dialogs
 
+mod guard;
+mod handoff;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket},
@@ -20,40 +23,108 @@ use axum::{
     Router,
 };
 use dlman_core::DlmanCore;
-use dlman_types::{CoreEvent, Download, MediaDownloadRequest, MediaDownloadResponse, MediaProtocol};
+use dlman_types::{CoreEvent, Download, MediaDownloadRequest, MediaProtocol};
 use futures_util::{SinkExt, StreamExt};
+use handoff::{Handoffs, Outcome, Stage};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, RwLock};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 // ============================================================================
 // Request/Response types
 // ============================================================================
 
 /// Request to show the download dialog (single URL)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct ShowDialogRequest {
     pub url: String,
     pub referrer: Option<String>,
     pub filename: Option<String>,
     pub cookies: Option<String>,
+    /// Where the browser's redirects ended, and the cookies it sent there.
+    pub final_url: Option<String>,
+    pub final_cookies: Option<String>,
+    pub user_agent: Option<String>,
+    pub size: Option<u64>,
+    /// The browser has already received this address as a file.
+    #[serde(default)]
+    pub is_file: bool,
 }
 
-/// Request to show the batch download dialog (multiple URLs)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShowBatchDialogRequest {
-    pub urls: Vec<String>,
+/// One link of a batch, with the browser's context for that address.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BatchLink {
+    pub url: String,
+    pub cookies: Option<String>,
     pub referrer: Option<String>,
 }
 
+/// Request to show the batch download dialog (multiple URLs)
+#[derive(Clone, Deserialize)]
+pub struct ShowBatchDialogRequest {
+    pub urls: Vec<String>,
+    pub referrer: Option<String>,
+    /// Sent by newer extensions in addition to `urls`.
+    #[serde(default)]
+    pub items: Vec<BatchLink>,
+    pub user_agent: Option<String>,
+}
+
+/// A detected stream, with the browser's identity.
+#[derive(Deserialize)]
+pub struct MediaDialogRequest {
+    #[serde(flatten)]
+    request: MediaDownloadRequest,
+    user_agent: Option<String>,
+}
+
 /// Response after requesting a dialog
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ShowDialogResponse {
     pub success: bool,
     pub error: Option<String>,
+    /// Lets the browser ask whether the app took the download over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<uuid::Uuid>,
+}
+
+impl From<Result<uuid::Uuid, String>> for ShowDialogResponse {
+    fn from(shown: Result<uuid::Uuid, String>) -> Self {
+        match shown {
+            Ok(id) => Self { success: true, error: None, handoff_id: Some(id) },
+            Err(error) => Self { success: false, error: Some(error), handoff_id: None },
+        }
+    }
+}
+
+/// Only what the extension displays: the full record holds cookies, credentials
+/// in signed addresses and local paths.
+#[derive(Debug, Serialize)]
+pub struct DownloadSummary {
+    pub id: uuid::Uuid,
+    pub url: String,
+    pub filename: String,
+    pub size: Option<u64>,
+    pub downloaded: u64,
+    pub status: dlman_types::DownloadStatus,
+    pub queue_id: uuid::Uuid,
+}
+
+impl From<Download> for DownloadSummary {
+    fn from(download: Download) -> Self {
+        Self {
+            id: download.id,
+            url: dlman_core::refresh::display_url(&download.url),
+            filename: download.filename,
+            size: download.size,
+            downloaded: download.downloaded,
+            status: download.status,
+            queue_id: download.queue_id,
+        }
+    }
 }
 
 /// Status response
@@ -104,6 +175,7 @@ pub struct WsEvent {
 pub struct ServerState {
     pub core: DlmanCore,
     pub app_handle: AppHandle,
+    handoffs: Arc<Handoffs>,
 }
 
 // ============================================================================
@@ -134,19 +206,19 @@ impl BrowserServer {
         let shared_state = Arc::new(RwLock::new(ServerState {
             core: self.core.clone(),
             app_handle: self.app_handle.clone(),
+            handoffs: Handoffs::shared(&self.app_handle),
         }));
-
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
         let app = Router::new()
             // Health check — extension pings this to check if app is running
             .route("/ping", get(|| async { "pong" }))
             // Dialog endpoints — extension sends URLs, app shows dialogs
             .route("/api/show-dialog", post(handle_show_dialog))
-            .route("/api/show-dialog/batch", post(handle_show_batch_dialog))
+            .route("/api/show-dialog/batch", post(handle_show_batch_dialog)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
+            // What became of a download the browser offered
+            .route("/api/handoffs/:id", get(handle_handoff))
+            .route("/api/handoffs/:id/withdraw", post(handle_withdraw_handoff))
             // REST API (data queries, download control)
             .route("/api/status", get(handle_status))
             .route("/api/queues", get(handle_get_queues))
@@ -178,7 +250,8 @@ impl BrowserServer {
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)))
             // WebSocket for real-time events (optional)
             .route("/ws", get(handle_websocket))
-            .layer(cors)
+            .layer(cors())
+            .layer(axum::middleware::from_fn_with_state(self.port, guard::guard))
             .with_state(shared_state);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
@@ -208,6 +281,86 @@ impl BrowserServer {
 // ============================================================================
 
 type SharedState = Arc<RwLock<ServerState>>;
+
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| guard::extension_origin(origin)))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+}
+
+/// Send an offer to the window and wait until it has it. Emitting alone also
+/// succeeds while the window is loading, when nobody listens yet.
+async fn present(state: &SharedState, event: &str, mut payload: serde_json::Value) -> Result<uuid::Uuid, String> {
+    // The lock must not be held while waiting: pausing a download needs it too.
+    let (app_handle, handoffs) = {
+        let state = state.read().await;
+        (state.app_handle.clone(), state.handoffs.clone())
+    };
+    let id = handoffs.offer();
+    payload["handoff_id"] = serde_json::json!(id);
+    if let Err(error) = app_handle.emit(event, payload) {
+        tracing::error!("Failed to emit {event}: {error}");
+        handoffs.settle(id, false);
+        return Err("Failed to open the download dialog.".into());
+    }
+    if !handoffs.delivered(id, handoff::DELIVERY_PATIENCE).await {
+        let _ = app_handle.emit(handoff::WITHDRAW_EVENT, serde_json::json!({ "id": id }));
+        return Err("DLMan is not ready to show downloads yet.".into());
+    }
+    request_attention(&app_handle);
+    Ok(id)
+}
+
+fn text(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+fn browser_agent(value: Option<String>) -> Option<String> {
+    value.filter(|value| dlman_core::refresh::valid_user_agent(value))
+}
+
+/// The address to download, its cookies, and a resolved address to try first.
+///
+/// Cookies are never sent to another origin. If the redirects ended at one with
+/// a session of its own, only that address and session can get the file; every
+/// other redirect is resolved again from the original, because it may expire.
+/// That includes signed addresses: they need no session, and some cookie of
+/// their host must not cost the download the address that still works later.
+fn download_source(request: &ShowDialogRequest) -> (String, Option<String>, Option<String>) {
+    let original = (request.url.clone(), text(request.cookies.clone()));
+    let resolved = request.final_url.clone().filter(|resolved| {
+        *resolved != request.url
+            && dlman_core::refresh::ordinary_url(resolved)
+            && !(request.url.starts_with("https:") && resolved.starts_with("http:"))
+    });
+    let Some(resolved) = resolved else { return (original.0, original.1, None) };
+    let origin = |url: &str| dlman_core::refresh::http_url(url).ok().map(|url| url.origin());
+    match text(request.final_cookies.clone()) {
+        Some(cookies) if origin(&resolved) != origin(&request.url) && !is_signed(&resolved) => (resolved, Some(cookies), None),
+        _ => (original.0, original.1, Some(resolved)),
+    }
+}
+
+/// What the browser knows about a file, besides its address and session.
+fn browser_details(request: &ShowDialogRequest, final_url: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "final_url": final_url,
+        "filename": text(request.filename.clone()),
+        "user_agent": browser_agent(request.user_agent.clone()),
+        "size": request.size,
+        "is_file": request.is_file,
+    })
+}
+
+/// Whether an address itself permits the download, usually for a limited time.
+fn is_signed(address: &str) -> bool {
+    dlman_core::refresh::http_url(address).is_ok_and(|url| url.query_pairs().any(|(name, value)| {
+        let name = name.to_ascii_lowercase();
+        !value.is_empty() && (["signature", "token", "hmac"].iter().any(|end| name.ends_with(end))
+            || ["sig", "sign", "expires", "expiry", "exp", "policy"].contains(&name.as_str()))
+    }))
+}
 
 type CaptureHttpError = (axum::http::StatusCode, &'static str);
 
@@ -250,8 +403,8 @@ async fn handle_web_media_download(
 ) -> Result<axum::Json<ControlResponse>, CaptureHttpError> {
     validate_capture_origin(&headers)?;
     let axum::Json(request) = request.map_err(|_| (axum::http::StatusCode::BAD_REQUEST, "Invalid video selection."))?;
-    let state = state.read().await;
-    let (preview, _) = state.core.web_media.validate_preview(request.inspection_id, &request.url, &request.selection).await
+    let core = state.read().await.core.clone();
+    let (preview, _) = core.web_media.validate_preview(request.inspection_id, &request.url, &request.selection).await
         .map_err(|_| (axum::http::StatusCode::BAD_REQUEST, "Video selection changed or expired. Refresh the quality list."))?;
     let payload = serde_json::json!({
         "url": request.url,
@@ -260,9 +413,8 @@ async fn handle_web_media_download(
         "web_media_selection": request.selection,
         "inspection_id": request.inspection_id,
     });
-    state.app_handle.emit("show-new-download-dialog", payload)
+    present(&state, "show-new-download-dialog", payload).await
         .map_err(|_| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Could not open the download dialog."))?;
-    request_attention(&state.app_handle);
     Ok(axum::Json(ControlResponse { success: true, error: None }))
 }
 
@@ -281,16 +433,11 @@ async fn handle_web_media_capture_bridge() -> impl IntoResponse {
 }
 
 fn validate_capture_origin(headers: &axum::http::HeaderMap) -> Result<(), CaptureHttpError> {
-    if let Some(value) = headers.get(header::ORIGIN) {
-        let origin = value.to_str().map_err(|_| (axum::http::StatusCode::FORBIDDEN, "Use the DLMan extension for browser capture."))?;
-        // Match a complete extension origin, not a prefix that also accepts paths,
-        // credentials, suffixes or an opaque/null web origin.
-        let host = origin.strip_prefix("chrome-extension://").or_else(|| origin.strip_prefix("moz-extension://"));
-        if !host.is_some_and(|host| !host.is_empty() && host.len() <= 128 && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')) {
-            return Err((axum::http::StatusCode::FORBIDDEN, "Use the DLMan extension for browser capture."));
-        }
+    if guard::allowed_origin(headers) {
+        Ok(())
+    } else {
+        Err((axum::http::StatusCode::FORBIDDEN, "Use the DLMan extension for browser capture."))
     }
-    Ok(())
 }
 
 async fn handle_web_media_capture_status(
@@ -363,26 +510,32 @@ fn request_attention(app_handle: &AppHandle) {
 async fn handle_show_dialog(
     State(state): axum::extract::State<SharedState>,
     axum::Json(req): axum::Json<ShowDialogRequest>,
-) -> impl axum::response::IntoResponse {
-    let state = state.read().await;
-    let app_handle = &state.app_handle;
+) -> axum::Json<ShowDialogResponse> {
+    let core = state.read().await.core.clone();
+    let (url, cookies, final_url) = download_source(&req);
+    let referrer = text(req.referrer.clone());
+    let filename = text(req.filename.clone());
 
-    if let Some(session) = state.core.download_manager.capture_refresh_candidate(
-        req.url.clone(), req.referrer.clone(), req.filename.clone(), req.cookies.clone(),
+    if let Some(session) = core.download_manager.capture_refresh_candidate(
+        url.clone(), referrer.clone(), filename.clone(), cookies.clone(), req.user_agent.clone(),
     ).await {
-        if app_handle.emit("download-refresh-candidate", &session).is_ok() {
-            request_attention(app_handle);
-            return axum::Json(ShowDialogResponse { success: true, error: None });
+        if let Ok(mut payload) = serde_json::to_value(&session) {
+            // The user may still choose an ordinary download of this file.
+            payload["browser"] = browser_details(&req, final_url.as_deref());
+            if let Ok(id) = present(&state, "download-refresh-candidate", payload).await {
+                state.read().await.handoffs.replaces_address(id, url);
+                return axum::Json(Ok(id).into());
+            }
         }
-        // Restore the ordinary dialog if delivery to the refresh UI failed.
+        // Restore the ordinary dialog if the refresh UI did not take it.
         if let Some(candidate) = session.candidate {
-            let _ = state.core.download_manager.release_refresh_candidate(session.session_id, candidate.candidate_id).await;
+            let _ = core.download_manager.release_refresh_candidate(session.session_id, candidate.candidate_id).await;
         }
     }
 
     // Auto-detect HLS/DASH streaming URLs and include media metadata
     // so the frontend dialog routes to start_media_download instead of add_download.
-    let url_lower = req.url.split('?').next().unwrap_or(&req.url).to_lowercase();
+    let url_lower = url.split('?').next().unwrap_or(&url).to_lowercase();
     let media_protocol = if url_lower.ends_with(".m3u8") || url_lower.contains(".m3u8/") {
         Some("hls")
     } else if url_lower.ends_with(".mpd") || url_lower.contains(".mpd/") {
@@ -392,79 +545,106 @@ async fn handle_show_dialog(
     };
 
     // Emit event to frontend with the full request (url, referrer, filename, cookies)
-    let payload = serde_json::json!({
-        "url": req.url,
-        "referrer": req.referrer,
-        "filename": req.filename,
-        "cookies": req.cookies,
+    let mut payload = browser_details(&req, final_url.as_deref());
+    payload["url"] = serde_json::json!(url);
+    payload["referrer"] = serde_json::json!(referrer);
+    payload["cookies"] = serde_json::json!(cookies);
+    if media_protocol.is_some() {
         // Include media metadata when URL is a streaming manifest
-        "media_protocol": media_protocol,
-        "media_master_url": if media_protocol.is_some() { Some(&req.url) } else { None },
-    });
-    if let Err(e) = app_handle.emit("show-new-download-dialog", payload) {
-        tracing::error!("Failed to emit show-new-download-dialog: {}", e);
-        return axum::Json(ShowDialogResponse {
-            success: false,
-            error: Some(format!("Failed to open dialog: {}", e)),
-        });
+        payload["media_protocol"] = serde_json::json!(media_protocol);
+        payload["media_master_url"] = serde_json::json!(url);
     }
-
-    // Activate the download dialog and request attention.
-    request_attention(app_handle);
-
-    axum::Json(ShowDialogResponse {
-        success: true,
-        error: None,
-    })
+    axum::Json(present(&state, "show-new-download-dialog", payload).await.into())
 }
 
 /// POST /api/show-dialog/batch — bulk download dialog
 async fn handle_show_batch_dialog(
     State(state): axum::extract::State<SharedState>,
     axum::Json(req): axum::Json<ShowBatchDialogRequest>,
-) -> impl axum::response::IntoResponse {
-    let state = state.read().await;
-    let app_handle = &state.app_handle;
+) -> axum::Json<ShowDialogResponse> {
+    let user_agent = browser_agent(req.user_agent.clone());
+    let mut items = batch_links(req);
 
-    if req.urls.is_empty() {
-        return axum::Json(ShowDialogResponse {
-            success: false,
-            error: Some("No URLs provided".to_string()),
-        });
-    }
-
-    // If single URL, use the single dialog
-    if req.urls.len() == 1 {
-        let payload = serde_json::json!({
-            "url": req.urls[0],
-            "referrer": req.referrer,
-        });
-        if let Err(e) = app_handle.emit("show-new-download-dialog", payload) {
-            tracing::error!("Failed to emit show-new-download-dialog: {}", e);
-            return axum::Json(ShowDialogResponse {
-                success: false,
-                error: Some(format!("Failed to open dialog: {}", e)),
-            });
+    let shown = match items.len() {
+        0 => Err("No URLs provided".to_string()),
+        // If single URL, use the single dialog
+        1 => {
+            let item = items.remove(0);
+            present(&state, "show-new-download-dialog", serde_json::json!({
+                "url": item.url,
+                "referrer": item.referrer,
+                "cookies": item.cookies,
+                "user_agent": user_agent,
+            })).await
         }
-    } else {
         // Multiple URLs → batch dialog
-        let payload = serde_json::json!(req.urls);
-        if let Err(e) = app_handle.emit("show-batch-download-dialog", payload) {
-            tracing::error!("Failed to emit show-batch-download-dialog: {}", e);
-            return axum::Json(ShowDialogResponse {
-                success: false,
-                error: Some(format!("Failed to open dialog: {}", e)),
-            });
+        _ => present(&state, "show-batch-download-dialog", serde_json::json!({
+            "items": items,
+            "user_agent": user_agent,
+        })).await,
+    };
+    axum::Json(shown.into())
+}
+
+/// Older extensions send only the addresses and one common page.
+fn batch_links(request: ShowBatchDialogRequest) -> Vec<BatchLink> {
+    let links = if request.items.is_empty() {
+        request.urls.into_iter().map(|url| BatchLink { url, cookies: None, referrer: None }).collect()
+    } else {
+        request.items
+    };
+    let page = text(request.referrer);
+    links.into_iter().map(|link| BatchLink {
+        url: link.url,
+        cookies: text(link.cookies),
+        referrer: text(link.referrer).or_else(|| page.clone()),
+    }).collect()
+}
+
+#[derive(Serialize)]
+struct HandoffResponse {
+    status: Outcome,
+}
+
+/// GET /api/handoffs/:id — may the browser discard its own copy?
+async fn handle_handoff(
+    State(state): State<SharedState>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> Result<axum::Json<HandoffResponse>, axum::http::StatusCode> {
+    let (core, handoffs) = {
+        let state = state.read().await;
+        (state.core.clone(), state.handoffs.clone())
+    };
+    let status = match handoffs.stage(id).ok_or(axum::http::StatusCode::NOT_FOUND)? {
+        Stage::Sent | Stage::Received => Outcome::Pending,
+        Stage::Accepted => Outcome::Accepted,
+        Stage::Rejected => Outcome::Rejected,
+        Stage::Added(download) => {
+            // Asked first: a transfer that ends in between has saved its result.
+            let running = core.download_manager.is_active(download).await;
+            match core.get_download(download).await {
+                Ok(download) => handoffs.judge(id, Some(&download), running),
+                Err(dlman_core::DlmanError::NotFound(_)) => handoffs.judge(id, None, running),
+                // A list that cannot be read now says nothing about the download.
+                Err(_) => Outcome::Pending,
+            }
         }
+    };
+    Ok(axum::Json(HandoffResponse { status }))
+}
+
+/// POST /api/handoffs/:id/withdraw — the browser has finished the file itself
+/// or continues with it.
+async fn handle_withdraw_handoff(
+    State(state): State<SharedState>,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> axum::Json<ControlResponse> {
+    let state = state.read().await;
+    let withdrawn = state.handoffs.withdraw(id);
+    if withdrawn {
+        let _ = state.app_handle.emit(handoff::WITHDRAW_EVENT, serde_json::json!({ "id": id }));
     }
-
-    // Activate the download dialog and request attention.
-    request_attention(app_handle);
-
-    axum::Json(ShowDialogResponse {
-        success: true,
-        error: None,
-    })
+    axum::Json(ControlResponse { success: withdrawn, error: None })
 }
 
 async fn handle_status(
@@ -505,8 +685,8 @@ async fn handle_get_downloads(
 ) -> impl axum::response::IntoResponse {
     let state = state.read().await;
     match state.core.get_all_downloads().await {
-        Ok(downloads) => axum::Json(downloads),
-        Err(_) => axum::Json(Vec::<Download>::new()),
+        Ok(downloads) => axum::Json(downloads.into_iter().map(DownloadSummary::from).collect()),
+        Err(_) => axum::Json(Vec::new()),
     }
 }
 
@@ -521,7 +701,7 @@ async fn handle_pause_download(
         });
     };
 
-    let state = state.write().await;
+    let state = state.read().await;
     match state.core.pause_download(uuid).await {
         Ok(_) => axum::Json(ControlResponse {
             success: true,
@@ -545,7 +725,7 @@ async fn handle_resume_download(
         });
     };
 
-    let state = state.write().await;
+    let state = state.read().await;
     match state.core.resume_download(uuid).await {
         Ok(_) => axum::Json(ControlResponse {
             success: true,
@@ -569,7 +749,7 @@ async fn handle_cancel_download(
         });
     };
 
-    let state = state.write().await;
+    let state = state.read().await;
     match state.core.cancel_download(uuid).await {
         Ok(_) => axum::Json(ControlResponse {
             success: true,
@@ -638,17 +818,16 @@ async fn handle_cancel_youtube_verification(
 
 async fn handle_media_download(
     State(state): axum::extract::State<SharedState>,
-    axum::Json(req): axum::Json<MediaDownloadRequest>,
-) -> impl axum::response::IntoResponse {
-    let state = state.read().await;
-    let app_handle = &state.app_handle;
+    axum::Json(MediaDialogRequest { request: req, user_agent }): axum::Json<MediaDialogRequest>,
+) -> axum::Json<ShowDialogResponse> {
     if req.media.protocol == MediaProtocol::Youtube {
+        let core = state.read().await.core.clone();
         let validation = match (&req.youtube_selection, req.inspection_id) {
-            (Some(selection), Some(id)) => state.core.youtube.validate_preview(id, &req.media.master_url, selection).await.map(|_| ()),
+            (Some(selection), Some(id)) => core.youtube.validate_preview(id, &req.media.master_url, selection).await.map(|_| ()),
             _ => Err(dlman_core::DlmanError::InvalidOperation("Select a YouTube quality before downloading.".into())),
         };
         if let Err(error) = validation {
-            return axum::Json(MediaDownloadResponse { success: false, download_id: None, error: Some(error.to_string()) });
+            return axum::Json(Err(error.to_string()).into());
         }
     }
 
@@ -703,11 +882,13 @@ async fn handle_media_download(
             })
         });
 
+    let browser = req.media.protocol != MediaProtocol::Youtube;
     let payload = serde_json::json!({
         "url": download_url,
-        "referrer": req.media.referrer,
+        "referrer": text(req.media.referrer),
         "filename": filename,
-        "cookies": if req.media.protocol == MediaProtocol::Youtube { None } else { req.media.cookies },
+        "cookies": text(req.media.cookies).filter(|_| browser),
+        "user_agent": browser_agent(user_agent).filter(|_| browser),
         "youtube_selection": req.youtube_selection,
         "media_quality": req.media_quality,
         "inspection_id": req.inspection_id,
@@ -718,21 +899,7 @@ async fn handle_media_download(
         "variant_index": req.variant_index,
     });
 
-    if let Err(e) = app_handle.emit("show-new-download-dialog", payload) {
-        return axum::Json(MediaDownloadResponse {
-            success: false,
-            download_id: None,
-            error: Some(format!("Failed to open download dialog: {}", e)),
-        });
-    }
-
-    request_attention(app_handle);
-
-    axum::Json(MediaDownloadResponse {
-        success: true,
-        download_id: None,
-        error: None,
-    })
+    axum::Json(present(&state, "show-new-download-dialog", payload).await.into())
 }
 
 // ============================================================================
@@ -768,7 +935,13 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
 
     let event_tx = tx.clone();
     let forward_task = tokio::spawn(async move {
-        while let Ok(event) = event_rx.recv().await {
+        loop {
+            let event = match event_rx.recv().await {
+                Ok(event) => event,
+                // Missed progress is made up for by the next event.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             let ws_event = match &event {
                 CoreEvent::DownloadProgress {
                     id,
@@ -853,4 +1026,105 @@ async fn handle_ws_connection(socket: WebSocket, state: SharedState) {
     // Cleanup
     forward_task.abort();
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(final_url: &str, final_cookies: Option<&str>) -> ShowDialogRequest {
+        ShowDialogRequest {
+            url: "https://site.test/download?token=1".into(),
+            cookies: Some("site=1".into()),
+            final_url: Some(final_url.into()),
+            final_cookies: final_cookies.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn redirected_downloads_never_mix_the_cookies_of_two_origins() {
+        let original = "https://site.test/download?token=1".to_owned();
+        // A signed address without a session expires, so the original stays.
+        let cdn = "https://cdn.test/file.zip?signature=1";
+        assert_eq!(
+            download_source(&request(cdn, None)),
+            (original.clone(), Some("site=1".into()), Some(cdn.into()))
+        );
+        assert_eq!(download_source(&request(cdn, Some(" "))).0, original);
+        // Nor does it need one: any cookie of its host is unrelated.
+        for signed in [cdn, "https://cdn.test/a?se=2026&sig=x", "https://cdn.test/a?X-Amz-Signature=x", "https://cdn.test/a?Expires=1"] {
+            assert_eq!(
+                download_source(&request(signed, Some("cdn=2"))),
+                (original.clone(), Some("site=1".into()), Some(signed.into()))
+            );
+        }
+        // Only the session of the other origin opens this one.
+        let private = "https://cdn.test/download?id=5&export=download&sig=";
+        assert_eq!(
+            download_source(&request(private, Some("cdn=2"))),
+            (private.into(), Some("cdn=2".into()), None)
+        );
+        let moved = "https://site.test/files/file.zip";
+        assert_eq!(
+            download_source(&request(moved, Some("site=1; path=2"))),
+            (original.clone(), Some("site=1".into()), Some(moved.into()))
+        );
+        for unusable in ["", "blob:https://site.test/1", "http://cdn.test/file.zip", &original] {
+            assert_eq!(download_source(&request(unusable, Some("cdn=2"))), (original.clone(), Some("site=1".into()), None));
+        }
+    }
+
+    #[test]
+    fn requests_of_older_extensions_are_still_understood() {
+        let single: ShowDialogRequest = serde_json::from_str(r#"{"url":"https://a.test/1","referrer":""}"#).unwrap();
+        assert!(!single.is_file && single.final_url.is_none());
+        let batch: ShowBatchDialogRequest =
+            serde_json::from_str(r#"{"urls":["https://a.test/1","https://b.test/2"],"referrer":"https://a.test/"}"#).unwrap();
+        let links = batch_links(batch);
+        assert_eq!(links.len(), 2);
+        assert!(links.iter().all(|link| link.cookies.is_none() && link.referrer.as_deref() == Some("https://a.test/")));
+    }
+
+    #[test]
+    fn batch_links_keep_their_own_cookies_and_page() {
+        let batch: ShowBatchDialogRequest = serde_json::from_value(serde_json::json!({
+            "urls": ["https://a.test/1", "https://b.test/2"],
+            "referrer": "https://a.test/",
+            "items": [
+                { "url": "https://a.test/1", "cookies": "a=1", "referrer": "https://a.test/frame" },
+                { "url": "https://b.test/2", "cookies": "" },
+            ],
+        })).unwrap();
+        let links = batch_links(batch);
+        assert_eq!(links[0].cookies.as_deref(), Some("a=1"));
+        assert_eq!(links[0].referrer.as_deref(), Some("https://a.test/frame"));
+        assert_eq!(links[1].cookies, None);
+        assert_eq!(links[1].referrer.as_deref(), Some("https://a.test/"));
+    }
+
+    #[test]
+    fn listed_downloads_contain_no_secrets() {
+        let mut download = Download::new("https://a.test/file.zip?signature=secret".into(), "C:/secret/folder".into(), uuid::Uuid::nil());
+        download.filename = "file.zip".into();
+        download.final_url = Some("https://cdn.test/file.zip?signature=secret".into());
+        download.source_page_url = Some("https://a.test/?session=secret".into());
+        download.cookies = Some("sid=secret".into());
+        download.user_agent = Some("secret agent".into());
+        download.error = Some("secret".into());
+        let listed = serde_json::to_value(DownloadSummary::from(download)).unwrap();
+        assert!(!listed.to_string().contains("secret"), "{listed}");
+        assert_eq!(listed["url"], "https://a.test/file.zip");
+        assert_eq!(listed["filename"], "file.zip");
+        assert_eq!(listed["status"], "pending");
+    }
+
+    #[test]
+    fn dialog_responses_name_the_handoff_only_on_success() {
+        let id = uuid::Uuid::new_v4();
+        let shown = serde_json::to_value(ShowDialogResponse::from(Ok(id))).unwrap();
+        assert_eq!(shown, serde_json::json!({ "success": true, "error": null, "handoff_id": id }));
+        let failed = serde_json::to_value(ShowDialogResponse::from(Err("no".to_string()))).unwrap();
+        assert_eq!(failed, serde_json::json!({ "success": false, "error": "no" }));
+    }
 }

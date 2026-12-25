@@ -1,6 +1,7 @@
 //! Tauri commands for the desktop application
 
 use crate::state::AppState;
+use dlman_core::KnownFile;
 use dlman_types::{Download, LinkInfo, Queue, QueueOptions, Settings, SiteCredential};
 use std::path::PathBuf;
 use tauri::{Manager, State};
@@ -19,6 +20,20 @@ pub struct ProbedInfo {
     pub final_url: Option<String>,
 }
 
+/// What the page knows about a download: from probing it, and from the browser
+/// that handed it over.
+fn known_file(info: Option<ProbedInfo>, user_agent: Option<String>, source_page_url: Option<String>) -> KnownFile {
+    let info = info.unwrap_or_default();
+    KnownFile { filename: info.filename, size: info.size, final_url: info.final_url, source_page_url, user_agent }
+}
+
+/// A login typed for one download that the user chose not to save.
+#[derive(serde::Deserialize)]
+pub struct OneTimeCredentials {
+    pub username: String,
+    pub password: String,
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn add_download(
     state: State<'_, AppState>,
@@ -29,9 +44,10 @@ pub async fn add_download(
     probed_info: Option<ProbedInfo>,
     start_later: Option<bool>,
     cookies: Option<String>,
+    user_agent: Option<String>,
     source_page_url: Option<String>,
 ) -> Result<Download, String> {
-    tracing::info!("[add_download] URL={} start_later={:?}", &url, start_later);
+    tracing::info!("[add_download] URL={} start_later={:?}", dlman_core::refresh::display_url(&url), start_later);
     // The core preserves destination, queue and category when routing manifest URLs.
     let queue_uuid = Uuid::parse_str(&queue_id).map_err(|e| e.to_string())?;
     let category_uuid = category_id.map(|s| Uuid::parse_str(&s).map_err(|e| e.to_string())).transpose()?;
@@ -40,52 +56,12 @@ pub async fn add_download(
 
     state
         .with_core_async(|core| async move { 
-            let mut download = core.add_download(&url, dest_path, queue_uuid, category_uuid, cookies.clone(), false).await?;
-
-            // Apply probed info if provided (filename, size from dialog probe)
-            if let Some(info) = probed_info {
-                let mut updated = false;
-                // The dialog's filename is user-editable, so sanitize it, and run it
-                // through the collision check — assigning it straight through let two
-                // downloads point at the same file on disk.
-                if let Some(filename) = info
-                    .filename
-                    .as_deref()
-                    .and_then(dlman_core::filename::sanitize_filename)
-                {
-                    let filename = if let Some(job) = download.web_media.clone() {
-                        let job: dlman_types::WebMediaJob = serde_json::from_value(job)
-                            .map_err(|_| dlman_core::DlmanError::InvalidOperation("Invalid stored video selection.".into()))?;
-                        dlman_core::media::youtube::safe_web_filename(&filename, &job.selection.container)?
-                    } else { filename };
-                    let filename = core
-                        .unique_filename(&download.destination, &filename, Some(download.id))
-                        .await;
-                    if filename != download.filename {
-                        download.filename = filename;
-                        updated = true;
-                    }
-                }
-                if let Some(size) = info.size {
-                    download.size = Some(size);
-                    updated = true;
-                }
-                if let Some(final_url) = info.final_url {
-                    download.final_url = Some(final_url);
-                    updated = true;
-                }
-                if updated {
-                    core.download_manager.db().upsert_download(&download).await?;
-                    // Emit update event so UI reflects the probed filename/size
-                    core.emit(dlman_types::CoreEvent::DownloadUpdated {
-                        download: download.clone(),
-                    });
-                }
-            }
-            
-            download.source_page_url = source_page_url.filter(|url| dlman_core::refresh::http_url(url).is_ok());
-            core.download_manager.db().upsert_download(&download).await?;
-            core.emit(dlman_types::CoreEvent::DownloadUpdated { download: download.clone() });
+            // The dialog has usually probed the address already, so its name and
+            // size spare another request. The name is also editable there.
+            let known = known_file(probed_info, user_agent, source_page_url);
+            let download = core.add_known_download(
+                &url, dest_path, queue_uuid, category_uuid, cookies, known, false,
+            ).await?;
             if auto_start { core.resume_download(download.id).await?; }
             Ok(download)
         })
@@ -98,6 +74,10 @@ pub async fn add_download(
 pub struct BatchDownloadRequest {
     pub url: String,
     pub probed_info: Option<ProbedInfo>,
+    /// The browser's context for this link, for links from the extension.
+    pub cookies: Option<String>,
+    pub user_agent: Option<String>,
+    pub source_page_url: Option<String>,
 }
 
 /// Add multiple downloads at once (batch import)
@@ -117,59 +97,48 @@ pub async fn add_downloads_batch(
 
     state
         .with_core_async(|core| async move {
-            let mut results = Vec::with_capacity(downloads.len());
-            
-            for req in downloads {
-                let add_result = core.add_download(&req.url, dest_path.clone(), queue_uuid, category_uuid, None, should_start).await;
-                
-                match add_result {
-                    Ok(mut download) => {
-                        // Apply probed info if provided
-                        if let Some(info) = req.probed_info {
-                            let mut updated = false;
-                            // Sanitized and de-duplicated for the same reason as the
-                            // single-download path above.
-                            if let Some(filename) = info
-                                .filename
-                                .as_deref()
-                                .and_then(dlman_core::filename::sanitize_filename)
-                            {
-                                let filename = core
-                                    .unique_filename(&download.destination, &filename, Some(download.id))
-                                    .await;
-                                if filename != download.filename {
-                                    download.filename = filename;
-                                    updated = true;
-                                }
-                            }
-                            if let Some(size) = info.size {
-                                download.size = Some(size);
-                                updated = true;
-                            }
-                            if let Some(final_url) = info.final_url {
-                                download.final_url = Some(final_url);
-                                updated = true;
-                            }
-                            if updated {
-                                core.download_manager.db().upsert_download(&download).await?;
-                                // Emit update event so UI reflects the probed filename/size
-                                core.emit(dlman_types::CoreEvent::DownloadUpdated {
-                                    download: download.clone(),
-                                });
-                            }
-                        }
-                        results.push(download);
-                    }
+            Ok(add_batch(&core, downloads, dest_path, queue_uuid, category_uuid, should_start).await)
+        })
+        .await
+}
+
+/// Add every download that can be added. They only start once all are there,
+/// and only as many at a time as the queue and global limits allow.
+async fn add_batch(
+    core: &dlman_core::DlmanCore,
+    requests: Vec<BatchDownloadRequest>,
+    destination: PathBuf,
+    queue_id: Uuid,
+    category_id: Option<Uuid>,
+    start: bool,
+) -> Vec<Download> {
+    use futures_util::StreamExt;
+    // Links without a known name are looked up, a few at a time.
+    let added: Vec<Option<Download>> = futures_util::stream::iter(requests)
+        .map(|request| {
+            let destination = destination.clone();
+            async move {
+                let known = known_file(request.probed_info, request.user_agent, request.source_page_url);
+                match core.add_known_download(&request.url, destination, queue_id, category_id, request.cookies, known, false).await {
+                    Ok(download) => Some(download),
                     Err(e) => {
-                        tracing::warn!("Failed to add download {}: {}", req.url, e);
-                        // Continue with other downloads
+                        tracing::warn!("Failed to add download {}: {}", dlman_core::refresh::display_url(&request.url), e);
+                        None // Continue with other downloads
                     }
                 }
             }
-            
-            Ok(results)
         })
-        .await
+        .buffered(8)
+        .collect()
+        .await;
+    let added: Vec<Download> = added.into_iter().flatten().collect();
+    if start {
+        let ids: Vec<Uuid> = added.iter().map(|download| download.id).collect();
+        for (id, error) in core.start_within_limits(&ids).await {
+            tracing::warn!("Failed to start download {}: {}", id, error);
+        }
+    }
+    added
 }
 
 #[tauri::command]
@@ -180,12 +149,55 @@ pub async fn pause_download(state: State<'_, AppState>, id: String) -> Result<()
         .await
 }
 
+/// Start one download now, even if the queue is full. `credentials` is a login
+/// for this download only; it is kept in memory and never saved.
 #[tauri::command]
-pub async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn resume_download(
+    state: State<'_, AppState>,
+    id: String,
+    credentials: Option<OneTimeCredentials>,
+) -> Result<(), String> {
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     state
-        .with_core_async(|core| async move { core.resume_download(uuid).await })
+        .with_core_async(|core| async move {
+            if let Some(login) = credentials {
+                core.download_manager.set_session_login(uuid, login.username, login.password).await?;
+            }
+            core.resume_download(uuid).await
+        })
         .await
+}
+
+/// Start several downloads, only as many at a time as the queue and global
+/// limits allow. The others stay queued and start by themselves later.
+/// Fails if some cannot be started, after dealing with all of them.
+#[tauri::command]
+pub async fn resume_downloads(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    let ids = parse_ids(&ids)?;
+    state
+        .with_core_async(|core| async move {
+            let mut failed = core.start_within_limits(&ids).await;
+            for (id, error) in &failed {
+                tracing::warn!("Failed to start download {}: {}", id, error);
+            }
+            failed.pop().map_or(Ok(()), |(_, error)| Err(error))
+        })
+        .await
+}
+
+/// Move downloads to another queue, whose limits then apply to them. Each one
+/// that moved is announced with a `download-updated` event.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn move_downloads(state: State<'_, AppState>, ids: Vec<String>, queue_id: String) -> Result<(), String> {
+    let ids = parse_ids(&ids)?;
+    let queue_id = Uuid::parse_str(&queue_id).map_err(|e| e.to_string())?;
+    state
+        .with_core_async(|core| async move { core.move_downloads(ids, queue_id).await })
+        .await
+}
+
+fn parse_ids(ids: &[String]) -> Result<Vec<Uuid>, String> {
+    ids.iter().map(|id| Uuid::parse_str(id).map_err(|e| e.to_string())).collect()
 }
 
 #[tauri::command]
@@ -238,11 +250,21 @@ pub async fn release_refresh_candidate(
     app.emit("show-new-download-dialog", capture).map_err(|_| "Could not open the new-download dialog.".to_string())
 }
 
+/// Try a failed download again. For `credentials` see [`resume_download`].
 #[tauri::command]
-pub async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn retry_download(
+    state: State<'_, AppState>,
+    id: String,
+    credentials: Option<OneTimeCredentials>,
+) -> Result<(), String> {
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     state
-        .with_core_async(|core| async move { core.retry_download(uuid).await })
+        .with_core_async(|core| async move {
+            if let Some(login) = credentials {
+                core.download_manager.set_session_login(uuid, login.username, login.password).await?;
+            }
+            core.retry_download(uuid).await
+        })
         .await
 }
 
@@ -303,13 +325,15 @@ pub async fn start_youtube_download(state: State<'_, AppState>, url: String, ins
 #[tauri::command(rename_all = "snake_case")]
 pub async fn inspect_web_media(
     state: State<'_, AppState>, url: String, capture_id: Option<String>, source_id: Option<String>,
-    referrer: Option<String>, cookies: Option<String>, page_title: Option<String>, master_url: Option<String>,
+    referrer: Option<String>, cookies: Option<String>, user_agent: Option<String>,
+    page_title: Option<String>, master_url: Option<String>,
 ) -> Result<dlman_types::WebMediaInspection, String> {
     let capture_id = capture_id.map(|id| Uuid::parse_str(&id)).transpose().map_err(|_| "Invalid capture ID")?;
     let _ = page_title;
     let probe_url = master_url.clone().unwrap_or_else(|| url.clone());
     let context = if referrer.is_some() || cookies.is_some() || master_url.is_some() {
-        Some(dlman_core::media::web::legacy_context(&probe_url, referrer, cookies).map_err(|e| e.to_string())?)
+        Some(dlman_core::media::web::legacy_context(&probe_url, referrer, cookies)
+            .map_err(|e| e.to_string())?.with_user_agent(user_agent))
     } else { None };
     state.with_core_async(|core| async move {
         let proxy = core.get_settings().await.proxy;
@@ -347,9 +371,10 @@ pub async fn start_web_media_download(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn begin_web_media_capture(state: State<'_, AppState>, url: String) -> Result<dlman_types::WebMediaCapture, String> {
+    // The port in use, which differs from the setting if that one is taken.
+    let port = state.browser_server_status().await?.port;
     state.with_core_async(|core| async move {
         let mut capture = core.web_media.begin_capture(&url).await?;
-        let port = core.get_settings().await.browser_integration_port;
         capture.bridge_url = Some(format!("http://127.0.0.1:{port}/web-media-capture#{}", capture.id));
         Ok(capture)
     }).await
@@ -420,10 +445,14 @@ pub async fn delete_download(
         .await
 }
 
+/// An absent field stays as it is; `null` clears it.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DownloadUpdates {
+    /// Bytes per second. `0` is unlimited, `null` follows the queue's limit.
+    #[serde(default, deserialize_with = "dlman_types::clearable")]
     pub speed_limit: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "dlman_types::clearable")]
     pub category_id: Option<Option<String>>,
     pub destination: Option<String>,
 }
@@ -590,9 +619,15 @@ pub async fn update_settings(
     settings: Settings,
 ) -> Result<(), String> {
     tracing::info!("update_settings called with default_segments={}", settings.default_segments);
-    state
-        .with_core_async(|core| async move { crate::autostart::save(&app_handle, &core, settings).await })
-        .await
+    state.save_settings(&app_handle, settings).await
+}
+
+/// Whether the browser extension can connect, on which port, and if not why.
+#[tauri::command]
+pub async fn get_browser_server_status(
+    state: State<'_, AppState>,
+) -> Result<crate::browser_connection::BrowserServerStatus, String> {
+    state.browser_server_status().await
 }
 
 // ============================================================================
@@ -644,7 +679,8 @@ pub async fn delete_credential(
 #[tauri::command]
 pub async fn export_data(state: State<'_, AppState>) -> Result<String, String> {
     state
-        .with_core_async(|core| async move { core.export_data().await })
+        // Without cookies and the proxy login: the file may be shared.
+        .with_core_async(|core| async move { core.export_data(false).await })
         .await
 }
 
@@ -757,7 +793,7 @@ pub async fn open_folder(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn open_file(path: String) -> Result<(), String> {
-    let path = PathBuf::from(&path);
+    let path = existing_file(&path)?;
     
     #[cfg(target_os = "macos")]
     {
@@ -769,10 +805,9 @@ pub async fn open_file(path: String) -> Result<(), String> {
     
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // The shell may show a dialog and run extensions, so not on a thread
+        // that transfers share.
+        tokio::task::spawn_blocking(move || shell_open(&path)).await.map_err(|e| e.to_string())??;
     }
     
     #[cfg(target_os = "linux")]
@@ -784,6 +819,38 @@ pub async fn open_file(path: String) -> Result<(), String> {
     }
     
     Ok(())
+}
+
+/// The path of a file to open, in the notation of the system.
+fn existing_file(path: &str) -> Result<PathBuf, String> {
+    // The page joins folder and name with a forward slash.
+    let path = if cfg!(windows) { PathBuf::from(path.replace('/', "\\")) } else { PathBuf::from(path) };
+    if !path.is_absolute() || !path.exists() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// Open a file with its application. The name comes from a server, so it must
+/// not pass through a command interpreter, which would run parts of it.
+#[cfg(target_os = "windows")]
+fn shell_open(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `file` is a valid string that ends with zero, and lives through the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(), std::ptr::null(), file.as_ptr(),
+            std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL,
+        )
+    };
+    // Values up to 32 are errors.
+    if result as usize > 32 {
+        return Ok(());
+    }
+    Err(format!("Could not open {}: {}", path.display(), std::io::Error::last_os_error()))
 }
 
 #[tauri::command]
@@ -928,74 +995,21 @@ fn run_post_action(action: &str, command: Option<String>) -> Result<(), String> 
     }
 }
 
-/// Move a completed download file to a new destination
+/// Move a completed download file to a new destination. It gets another name
+/// if that is taken there: use the returned download, which is also announced
+/// with a `download-updated` event.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn move_download_file(
     state: State<'_, AppState>,
     id: String,
     new_destination: String,
-) -> Result<(), String> {
-    let download_uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    let new_dest_path = PathBuf::from(&new_destination);
-    let operation_core = state.with_core_async(|core| async move { Ok(core) }).await?;
-    let _operation = operation_core.download_manager.edit_guard(download_uuid).await.map_err(String::from)?;
-    
-    // Get the download from core
-    let download = state
-        .with_core_async(|core| async move {
-            core.get_download(download_uuid).await
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    
-    if download.status != dlman_types::DownloadStatus::Completed {
-        return Err("Only completed downloads can move their output file.".into());
-    }
-
-    // Build source and destination paths
-    let source_path = PathBuf::from(&download.destination).join(&download.filename);
-    let dest_file_path = new_dest_path.join(&download.filename);
-    
-    // Check if source file exists
-    if !source_path.exists() {
-        return Err(format!("Source file not found: {}", source_path.display()));
-    }
-    
-    // Create destination directory if it doesn't exist
-    if !new_dest_path.exists() {
-        std::fs::create_dir_all(&new_dest_path)
-            .map_err(|e| format!("Failed to create destination directory: {}", e))?;
-    }
-    
-    // Move the file
-    std::fs::rename(&source_path, &dest_file_path)
-        .or_else(|_| {
-            // If rename fails (cross-device), try copy + delete
-            std::fs::copy(&source_path, &dest_file_path)?;
-            std::fs::remove_file(&source_path)?;
-            Ok::<_, std::io::Error>(())
-        })
-        .map_err(|e| format!("Failed to move file: {}", e))?;
-    
-    // Update the download's destination in the database and emit event
-    let new_dest_clone = new_destination.clone();
+) -> Result<Download, String> {
+    let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     state
         .with_core_async(|core| async move {
-            let mut updated_download = core.get_download(download_uuid).await?;
-            updated_download.destination = PathBuf::from(new_dest_clone);
-            core.download_manager.db().upsert_download(&updated_download).await?;
-            
-            // Emit event to update frontend
-            core.emit(dlman_types::CoreEvent::DownloadUpdated {
-                download: updated_download,
-            });
-            
-            Ok(())
+            core.move_completed_file(id, PathBuf::from(new_destination)).await.map(Download::without_secrets)
         })
         .await
-        .map_err(|e| e.to_string())?;
-    
-    Ok(())
 }
 
 // ============================================================================
@@ -1010,6 +1024,15 @@ pub async fn show_add_download_popup(
     url: Option<String>,
 ) -> Result<(), String> {
     state.window_manager.show_add_download_popup(&app_handle, url)
+}
+
+/// Requests to open the new download dialog from before the page could receive
+/// events, such as the `dlman://` link that started the application. Call it
+/// once the listener for `show-new-download-dialog` is registered. Each entry
+/// is an address, or `null` for an empty dialog, and is returned only once.
+#[tauri::command]
+pub fn take_pending_dialogs(state: State<'_, AppState>) -> Vec<Option<String>> {
+    state.window_manager.take_pending_dialogs()
 }
 
 /// Open DevTools for the main window (dev mode only)
@@ -1044,4 +1067,129 @@ pub async fn clear_all_downloads(state: State<'_, AppState>) -> Result<(), Strin
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dlman_types::DownloadStatus;
+
+    #[test]
+    fn a_cleared_limit_differs_from_an_absent_and_an_unlimited_one() {
+        let updates = |json| serde_json::from_str::<DownloadUpdates>(json).unwrap();
+        assert_eq!(updates(r#"{"speed_limit":null}"#).speed_limit, Some(None));
+        assert_eq!(updates(r#"{"speed_limit":0}"#).speed_limit, Some(Some(0)));
+        assert_eq!(updates("{}").speed_limit, None);
+        assert_eq!(updates(r#"{"category_id":null}"#).category_id, Some(None));
+        assert_eq!(updates(r#"{"destination":"x"}"#).category_id, None);
+    }
+
+    #[test]
+    fn only_existing_files_are_opened_and_names_are_not_interpreted() {
+        let folder = std::env::temp_dir().join(format!("dlman-open-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("Tom&Jerry%PATH%.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        // As the page builds it, with a forward slash before the name.
+        let shown = format!("{}/Tom&Jerry%PATH%.mp4", folder.display());
+        assert_eq!(existing_file(&shown).unwrap(), file);
+        assert!(existing_file(&format!("{}/missing.mp4", folder.display())).is_err());
+        assert!(existing_file("calc").is_err(), "a bare name could be a program");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    /// Accepts connections and never answers, so that transfers stay active.
+    async fn stalled_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_batch_keeps_probed_names_and_starts_only_what_the_limits_allow() {
+        let root = std::env::temp_dir().join(format!("dlman-batch-{}", Uuid::new_v4()));
+        let core = dlman_core::DlmanCore::new(root.join("data")).await.unwrap();
+        let mut settings = core.get_settings().await;
+        settings.max_concurrent_downloads = 2;
+        core.update_settings(settings).await.unwrap();
+        let server = stalled_server().await;
+        let request = |url: String| BatchDownloadRequest {
+            url,
+            probed_info: Some(ProbedInfo { filename: Some("report.pdf".into()), size: Some(1 << 20), final_url: None }),
+            cookies: None,
+            user_agent: None,
+            source_page_url: None,
+        };
+        let mut requests: Vec<_> = (0..5).map(|n| request(format!("{server}/get?id={n}"))).collect();
+        requests.insert(1, request("not an address".into()));
+        let waiting = core.add_known_download(&format!("{server}/later.bin"), root.join("out"), Uuid::nil(), None,
+            None, KnownFile::default(), false).await.unwrap();
+
+        let began = std::time::Instant::now();
+        let added = add_batch(&core, requests, root.join("out"), Uuid::nil(), None, true).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(4), "known names need no request");
+        assert_eq!(added.len(), 5, "one bad address does not stop the others");
+        let mut names: Vec<_> = added.iter().map(|d| d.filename.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["report (1).pdf", "report (2).pdf", "report (3).pdf", "report (4).pdf", "report.pdf"]);
+
+        let running = || async {
+            let mut running = 0;
+            for download in &added {
+                running += core.download_manager.is_active(download.id).await as usize;
+            }
+            running
+        };
+        for _ in 0..200 {
+            if running().await == 2 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(running().await, 2);
+        for download in &added {
+            let saved = core.get_download(download.id).await.unwrap();
+            assert_eq!((saved.filename.as_str(), saved.size), (download.filename.as_str(), Some(1 << 20)));
+        }
+        // "Download later" items of the same queue are not started along.
+        assert_eq!(core.get_download(waiting.id).await.unwrap().status, DownloadStatus::Queued);
+        assert!(!core.download_manager.is_active(waiting.id).await);
+
+        core.pause_all_downloads().await.unwrap();
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn links_of_a_batch_keep_the_browser_context_they_came_with() {
+        let root = std::env::temp_dir().join(format!("dlman-context-{}", Uuid::new_v4()));
+        let core = dlman_core::DlmanCore::new(root.join("data")).await.unwrap();
+        // As the batch dialog sends it.
+        let requests = serde_json::from_value(serde_json::json!([
+            { "url": "http://127.0.0.1:9/a.zip", "cookies": "sid=1", "user_agent": "Browser/1",
+              "source_page_url": "https://example.com/page" },
+            { "url": "http://127.0.0.1:9/b.zip", "probed_info": { "size": 5 } },
+            { "url": "http://127.0.0.1:9/c.zip", "user_agent": "bad\nagent", "source_page_url": "about:blank" },
+        ])).unwrap();
+        let added = add_batch(&core, requests, root.join("out"), Uuid::nil(), None, false).await;
+        let mut saved = Vec::new();
+        for download in &added {
+            let download = core.get_download(download.id).await.unwrap();
+            saved.push((download.cookies, download.user_agent, download.source_page_url));
+        }
+        let text = |value: &str| Some(value.to_string());
+        assert_eq!(saved, [
+            (text("sid=1"), text("Browser/1"), text("https://example.com/page")),
+            (None, None, None),
+            (None, None, None),
+        ]);
+        drop(core);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
