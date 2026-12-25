@@ -266,7 +266,7 @@ async fn split_transaction_collision_rolls_back_donor_and_keeps_other_rows() {
         .await
         .unwrap();
     db.upsert_download(&download).await.unwrap();
-    let (donor, child) = split_tail(&download.segments[0], 1).unwrap();
+    let (donor, child) = split_tail(&download.segments[0], 1, MIN_SPLIT_SIZE).unwrap();
     assert!(db
         .split_segment(download.id, &download.segments[0], &donor, &child)
         .await
@@ -295,7 +295,7 @@ async fn committed_split_survives_reopen_before_child_file_creation() {
     )
     .await
     .unwrap();
-    let (donor, child) = split_tail(&download.segments[0], 9).unwrap();
+    let (donor, child) = split_tail(&download.segments[0], 9, MIN_SPLIT_SIZE).unwrap();
     task.db
         .split_segment(download.id, &download.segments[0], &donor, &child)
         .await
@@ -572,13 +572,48 @@ async fn interrupted_split_child_retries_after_its_checkpointed_prefix() {
     assert!(fixture.max_active.load(Ordering::Acquire) <= 2);
 }
 
+/// A crash can leave the file of a range that was given up, and its number is
+/// used again.
+#[tokio::test]
+async fn a_split_never_adopts_a_file_that_was_left_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, Mode::GatedDonor).await;
+    let download = download(root.path(), &fixture.url);
+    let output = download.destination.join(&download.filename);
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    for index in 2..10 {
+        std::fs::write(crate::engine::scratch::part_path(&cache, download.id, index), [0xEE; 4096]).unwrap();
+    }
+    let (task, _) = make_task(root.path(), download, 2).await;
+    let work = tokio::spawn(task.run());
+    timeout(Duration::from_secs(10), fixture.helper.notified()).await.unwrap();
+    fixture.release.notify_one();
+    timeout(Duration::from_secs(10), work).await.unwrap().unwrap().unwrap();
+    assert!(tokio::fs::read(output).await.unwrap() == *fixture.body, "bytes of another range");
+}
+
+/// The donor's response still holds the right bytes, so it goes on alone.
+#[tokio::test]
+async fn a_child_with_a_wrong_answer_is_left_to_its_donor() {
+    for mode in [Mode::WrongChildRange, Mode::ChangedChildEtag] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, mode).await;
+        let download = download(root.path(), &fixture.url);
+        let output = download.destination.join(&download.filename);
+        let (mut task, _) = make_task(root.path(), download, 2).await;
+        task.max_retries = 0;
+        let work = tokio::spawn(task.run());
+        timeout(Duration::from_secs(10), fixture.helper.notified()).await.unwrap();
+        fixture.release.notify_one();
+        timeout(Duration::from_secs(10), work).await.unwrap().unwrap().unwrap();
+        assert_eq!(tokio::fs::read(output).await.unwrap(), *fixture.body);
+    }
+}
+
 #[tokio::test]
 async fn invalid_child_responses_stop_and_preserve_the_committed_donor_prefix() {
-    for mode in [
-        Mode::WrongChildRange,
-        Mode::ChangedChildEtag,
-        Mode::TruncatedChild,
-    ] {
+    for mode in [Mode::TruncatedChild] {
         let root = tempfile::tempdir().unwrap();
         let fixture = serve(12 * MIN_SPLIT_SIZE as usize + 37, mode).await;
         let download = download(root.path(), &fixture.url);
@@ -648,7 +683,7 @@ async fn concurrent_metadata_updates_preserve_splits_and_transfer_completion_pre
         .await
         .unwrap();
     db.upsert_download(&download).await.unwrap();
-    let (donor, child) = split_tail(&download.segments[0], 1).unwrap();
+    let (donor, child) = split_tail(&download.segments[0], 1, MIN_SPLIT_SIZE).unwrap();
     db.split_segment(download.id, &download.segments[0], &donor, &child)
         .await
         .unwrap();

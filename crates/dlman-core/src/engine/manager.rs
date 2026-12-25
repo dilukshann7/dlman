@@ -9,6 +9,7 @@ use crate::engine::download_task::{candidate_cache_dirs, resolve_segment_cache_d
 use crate::engine::{DownloadDatabase, DownloadTask, RateLimiter};
 use crate::error::DlmanError;
 use dlman_types::{CoreEvent, Download, DownloadStatus, LinkInfo, ProxySettings, TempStorageSettings};
+use futures::FutureExt;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +41,17 @@ pub struct DownloadManager {
     pub(super) event_tx: broadcast::Sender<CoreEvent>,
     /// Shared global and per-queue bandwidth budgets.
     pub budgets: Arc<super::SpeedBudgets>,
+    /// Connections each host accepts, shared by all downloads.
+    hosts: super::HostGates,
+    /// Logins the user entered for one download without saving them, with the
+    /// origin they were entered for. Never written to disk.
+    session_logins: Arc<std::sync::Mutex<HashMap<Uuid, (url::Origin, String, String)>>>,
+    /// The origin that asked for a login when each download last failed, which a
+    /// redirect may have led to.
+    login_origins: Arc<std::sync::Mutex<HashMap<Uuid, url::Origin>>>,
+    /// How often each download was told to pause. A start that was still waiting
+    /// at that time is void.
+    pauses: std::sync::Mutex<HashMap<Uuid, u64>>,
 }
 
 /// Handle to a running download task
@@ -55,13 +67,42 @@ pub(super) struct DownloadTaskHandle {
     rate_limiter: RateLimiter,
 }
 
-/// Build an HTTP client with optional proxy settings
+/// Remove scratch files that a completed download kept because the application
+/// ended right after recording the completion. Runs in the background: a saved
+/// folder may be on a drive that answers slowly or not at all.
+fn remove_leftovers(downloads: &[Download]) {
+    let mut folders = HashMap::<PathBuf, HashMap<String, PathBuf>>::new();
+    for download in downloads.iter().filter(|download| download.status == DownloadStatus::Completed) {
+        if let Some(folder) = &download.segment_cache_dir {
+            folders.entry(folder.clone()).or_default()
+                .insert(download.id.to_string(), download.destination.join(&download.filename));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        for (folder, completed) in folders {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Without the published file, these bytes may be the only copy.
+                let published = name.get(..36).and_then(|id| completed.get(id)).is_some_and(|file| file.is_file());
+                if published && name.ends_with(".part") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            super::scratch::remove_if_unused(&folder);
+        }
+    });
+}
+
+/// How long to wait for a stopping task to save its progress.
+const STOP_PATIENCE: Duration = Duration::from_secs(15);
+
 /// The manager's HTTP clients, swapped together when the proxy changes.
 struct Clients {
     probe: Client,
     transfer: Client,
 }
 
+/// Build an HTTP client with optional proxy settings
 pub fn build_http_client(proxy_settings: Option<&ProxySettings>) -> Result<Client, DlmanError> {
     build_client(proxy_settings, true)
 }
@@ -179,7 +220,45 @@ impl DownloadManager {
             temp_storage: Arc::new(RwLock::new(TempStorageSettings::default())),
             event_tx,
             budgets: Arc::default(),
+            hosts: super::HostGates::default(),
+            session_logins: Default::default(),
+            login_origins: Default::default(),
+            pauses: Default::default(),
         })
+    }
+
+    /// Use a login for this download only, until it is deleted or the app ends.
+    /// It takes precedence over saved logins and applies from the next start.
+    pub async fn set_session_login(&self, id: Uuid, username: String, password: String) -> Result<(), DlmanError> {
+        let download = self.db.load_download(id).await?.ok_or(DlmanError::NotFound(id))?;
+        let asked = self.login_origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+        let origin = match asked {
+            Some(origin) => origin,
+            None => super::refresh::http_url(&download.url)?.origin(),
+        };
+        self.session_logins.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, (origin, username, password));
+        Ok(())
+    }
+
+    /// The login entered for this download, if `url` is where it belongs.
+    pub(super) fn session_login(&self, id: Uuid, url: &str) -> Option<(String, String)> {
+        let origin = super::refresh::http_url(url).ok()?.origin();
+        self.session_logins.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .filter(|(entered_for, ..)| *entered_for == origin)
+            .map(|(_, username, password)| (username.clone(), password.clone()))
+    }
+
+    /// The logins a download may use where its redirects lead.
+    pub(super) async fn logins(&self, id: Uuid) -> Result<super::refresh::Logins, DlmanError> {
+        let saved = self.db.load_all_credentials().await?.into_iter().filter(|login| login.enabled).collect();
+        let entered = self.session_logins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+        Ok(super::refresh::Logins { entered, saved })
+    }
+
+    fn pauses(&self, id: Uuid) -> u64 {
+        self.pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).copied().unwrap_or(0)
     }
 
     /// Update the temp-storage policy used for new downloads. Called by the core
@@ -191,7 +270,16 @@ impl DownloadManager {
 
     /// Resolve the scratch directory for a download under the current policy.
     pub(super) async fn resolve_temp_dir(&self, download: &Download) -> PathBuf {
-        if let Some(directory) = &download.segment_cache_dir { return directory.clone(); }
+        // The saved directory holds the saved bytes. Without any, today's policy
+        // applies, unless a file was already created there.
+        let fresh = download.segments.iter().all(|segment| segment.downloaded == 0 && !segment.complete);
+        if let Some(directory) = &download.segment_cache_dir {
+            if !fresh || super::scratch::existing_layout(directory, download.id, &download.segments)
+                .await.map_or(true, |layout| layout.is_some())
+            {
+                return directory.clone();
+            }
+        }
         let policy = self.temp_storage.read().await.clone();
         // Legacy jobs did not persist their cache location. Find existing parts
         // before applying today's storage policy.
@@ -202,7 +290,6 @@ impl DownloadManager {
                 }
             }
         }
-        let policy = self.temp_storage.read().await.clone();
         resolve_segment_cache_dir(&policy, &download.destination, &self.data_dir, download.size)
     }
     
@@ -242,127 +329,80 @@ impl DownloadManager {
     /// Uses HEAD request first, falls back to partial GET if HEAD doesn't return size
     /// (some servers like GitHub don't return Content-Length for HEAD on redirected downloads)
     pub async fn probe_url(&self, url: &url::Url) -> Result<LinkInfo, DlmanError> {
-        info!("Probing URL: {}", url);
+        use super::refresh::header_string;
+        use reqwest::header;
+        info!("Probing URL: {}", super::refresh::display_url(url.as_str()));
+        // The dialog waits for this; the transfer itself asks again anyway.
+        const PATIENCE: Duration = Duration::from_secs(15);
+        // The transfer's own client: a download started from this information
+        // continues on the connection that is already open.
+        let client = self.scoped_client();
+        let request = |method: reqwest::Method, address: String, range: Option<&'static str>| {
+            let client = client.clone();
+            async move {
+                super::refresh::send_scoped(&client, method, &address, None, None, None, range, None).await
+            }
+        };
         
-        // Try HEAD first
-        let response = self.client().head(url.as_str()).send().await?;
-        
-        // Check for authentication required
-        let status = response.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            info!("URL requires authentication (HTTP {})", status.as_u16());
-            let filename = crate::filename::filename_from_url(url)
-                .unwrap_or_else(|| crate::filename::DEFAULT_FILENAME.to_string());
-            return Ok(LinkInfo {
-                url: url.to_string(),
-                final_url: Some(response.url().to_string()),
-                filename,
-                size: None,
-                content_type: None,
-                resumable: false,
-                error: None,
-                requires_auth: true,
-            });
-        }
-        
-        let final_url = response.url().to_string();
-        let mut size = response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok());
-        let mut content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let mut content_disposition = response
-            .headers()
-            .get(reqwest::header::CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let mut resumable = response
-            .headers()
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s == "bytes")
-            .unwrap_or(false);
+        // Many servers refuse or mishandle HEAD, for example for signed links, so
+        // only a successful answer counts; the GET below decides otherwise.
+        let head = match tokio::time::timeout(PATIENCE, request(reqwest::Method::HEAD, url.to_string(), None)).await {
+            Ok(Ok(response)) => Some(response),
+            Ok(Err(DlmanError::Network(error))) if error.is_connect() => return Err(DlmanError::Network(error)),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        let refused = |status: reqwest::StatusCode| matches!(status.as_u16(), 401 | 403);
+        let head_refused = head.as_ref().is_some_and(|response| refused(response.status()));
+        let mut final_url = head.as_ref().map_or_else(|| url.to_string(), |response| response.url().to_string());
+        let head = head.filter(|response| response.status().is_success());
+        let head_header = |name| head.as_ref().and_then(|response| header_string(response.headers(), name));
+        let head_size: Option<u64> = head_header(header::CONTENT_LENGTH).and_then(|value| value.parse().ok());
+        let mut content_type = head_header(header::CONTENT_TYPE);
+        let mut content_disposition = head_header(header::CONTENT_DISPOSITION);
+        let mut resumable = head_header(header::ACCEPT_RANGES).is_some_and(|value| value == "bytes");
+        let mut requires_auth = false;
+        // Servers that mishandle HEAD report zero, like an empty file does.
+        let mut size = head_size.filter(|size| *size > 0);
         
         // If HEAD didn't give us size, try a GET with Range header to get more info
         // This is needed for GitHub releases and similar CDNs
         if size.is_none() {
             info!("HEAD didn't return Content-Length, trying partial GET...");
-            match self.client()
-                .get(&final_url)
-                .header(reqwest::header::RANGE, "bytes=0-0")
-                .send()
-                .await
-            {
-                Ok(range_response) => {
-                    let status = range_response.status();
-                    info!("Partial GET response status: {}", status);
-
-                    // Some CDNs only name the file on GET, not on HEAD, so take
-                    // whatever the HEAD response didn't already tell us.
-                    if content_disposition.is_none() {
-                        content_disposition = range_response
-                            .headers()
-                            .get(reqwest::header::CONTENT_DISPOSITION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.to_string());
+            // After a refusal, start again from the original address.
+            let address = if head.is_some() { final_url.clone() } else { url.to_string() };
+            let request = request(reqwest::Method::GET, address, Some("bytes=0-0"));
+            match tokio::time::timeout(PATIENCE, request).await {
+                Ok(Ok(response)) if response.status().is_success() => {
+                    let headers = response.headers();
+                    if head.is_none() { final_url = response.url().to_string(); }
+                    // Some CDNs only name the file on GET, not on HEAD. What HEAD
+                    // said without knowing the size is only a fallback, and of no
+                    // use if it described an empty page instead of the file.
+                    if head_size == Some(0) {
+                        (content_disposition, content_type) = (None, None);
                     }
-                    if content_type.is_none() {
-                        content_type = range_response
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.to_string());
-                    }
-
-                    // Check Content-Range header for total size: "bytes 0-0/12345"
-                    if let Some(content_range) = range_response.headers().get(reqwest::header::CONTENT_RANGE) {
-                        if let Ok(range_str) = content_range.to_str() {
-                            info!("Content-Range header: {}", range_str);
-                            if let Some(total) = range_str.split('/').last() {
-                                if total != "*" { // "*" means unknown size
-                                    if let Ok(total_size) = total.parse::<u64>() {
-                                        size = Some(total_size);
-                                        resumable = true;
-                                        info!("Got size from Content-Range: {} bytes", total_size);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    
-                    // Check if we got a 206 Partial Content - means range is supported
-                    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                        resumable = true;
-                    } else if status == reqwest::StatusCode::OK {
-                        // Server ignored Range header - likely streaming/dynamic content
-                        // Try to get Content-Length from this response
-                        if let Some(len) = range_response.headers()
-                            .get(reqwest::header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                        {
-                            // Only use this if it's a reasonable size (> 1KB)
-                            // Some streaming servers return chunked encoding with no real length
-                            if len > 1024 {
-                                size = Some(len);
-                                info!("Got size from full GET Content-Length: {} bytes", len);
-                            }
-                        }
-                        // No range support for this URL
-                        resumable = false;
-                        info!("Server doesn't support Range requests (likely streaming/dynamic content)");
+                    content_disposition = header_string(headers, header::CONTENT_DISPOSITION).or(content_disposition);
+                    content_type = header_string(headers, header::CONTENT_TYPE).or(content_type);
+                    // 206 means ranges work and names the total: "bytes 0-0/12345".
+                    resumable = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                    size = if resumable {
+                        header_string(headers, header::CONTENT_RANGE)
+                            .and_then(|value| value.rsplit('/').next().and_then(|total| total.trim().parse().ok()))
+                    } else {
+                        header_string(headers, header::CONTENT_LENGTH).and_then(|value| value.parse().ok())
+                    };
+                    // Reading the single byte leaves the connection usable.
+                    if resumable && response.content_length().is_some_and(|length| length <= 1024) {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), response.bytes()).await;
                     }
                 }
-                Err(e) => {
-                    info!("Partial GET failed (continuing without size): {}", e);
-                }
+                Ok(Ok(response)) => requires_auth = head_refused || (head.is_none() && refused(response.status())),
+                Ok(Err(error)) if head.is_none() && !head_refused => return Err(error),
+                Err(_) if head.is_none() && !head_refused => return Err(DlmanError::Timeout),
+                Ok(Err(_)) | Err(_) => requires_auth = head_refused,
             }
         }
+        let size = size.or(head_size);
         
         let filename = crate::filename::resolve_filename(
             url,
@@ -378,7 +418,7 @@ impl DownloadManager {
             content_type,
             resumable,
             error: None,
-            requires_auth: false,
+            requires_auth,
         })
     }
     
@@ -392,8 +432,23 @@ impl DownloadManager {
         retry_delay_secs: u32,
         _credentials: Option<(String, String)>,
     ) -> Result<(), DlmanError> {
+        let pauses = self.pauses(download.id);
+        self.start_unless_paused(download, speed_limit, segment_count, max_retries, retry_delay_secs, pauses).await
+    }
+
+    /// Start a download, unless it was told to pause after `pauses` was read.
+    async fn start_unless_paused(
+        &self,
+        download: Download,
+        speed_limit: Option<u64>,
+        segment_count: u32,
+        max_retries: u32,
+        retry_delay_secs: u32,
+        pauses: u64,
+    ) -> Result<(), DlmanError> {
         let id = download.id;
         let transfer = self.admission.enter()?;
+        self.wait_until_stopped(id).await?;
         let _operation = self.edit_guard(id).await?;
         // A caller may have loaded a snapshot before a completed refresh.
         let download = self.db.load_download(id).await?.ok_or(DlmanError::NotFound(id))?;
@@ -403,8 +458,13 @@ impl DownloadManager {
         
         // Caller credentials may come from a pre-refresh URL snapshot. Resolve
         // credentials for the persisted address while holding its mutation guard.
-        let credentials = self.db.find_credentials_for_url(&download.url).await?.into_iter()
-            .find(|credential| credential.enabled).map(|credential| (credential.username, credential.password));
+        let logins = self.logins(id).await?;
+        let entered = logins.entered.clone();
+        let credentials = match self.session_login(id, &download.url) {
+            Some(login) => Some(login),
+            None => self.db.find_credentials_for_url(&download.url).await?.into_iter()
+                .find(|credential| credential.enabled).map(|credential| (credential.username, credential.password)),
+        };
 
         // Use write lock from the start to prevent race conditions
         // This ensures atomicity: check-then-insert happens under a single lock
@@ -415,13 +475,19 @@ impl DownloadManager {
             warn!("Download {} is already running", id);
             return Ok(());
         }
+        // A pause counts itself before it looks for a task, so it either finds
+        // the one started here or is noticed now.
+        if self.pauses(id) != pauses {
+            info!("Download {} was paused before it started", id);
+            return Ok(());
+        }
         
         info!("Starting download {}: {} (segments: {}, speed_limit: {:?}, max_retries: {})", 
               id, download.filename, segment_count, speed_limit, max_retries);
         
         // A download's own limit applies alone; without one, its bytes are
         // billed to the shared queue and global budgets (see SpeedBudgets).
-        let own_limit = download.speed_limit.and(speed_limit);
+        let own_limit = download.speed_limit;
         let download_rate_limiter = RateLimiter::new(own_limit.unwrap_or(0))
             .with_parents(self.budgets.parents(download.queue_id, download.speed_limit).await);
         
@@ -439,6 +505,7 @@ impl DownloadManager {
         // Resolve where this download's partial segment files will live, based
         // on the user's temp-storage policy (see resolve_segment_cache_dir).
         let temp_dir = self.resolve_temp_dir(&download).await;
+        let policy = self.temp_storage.read().await.clone();
         info!("Scratch directory for {}: {:?}", id, temp_dir);
 
         // Create download task with its own rate limiter
@@ -456,19 +523,42 @@ impl DownloadManager {
             retry_delay_secs,
             credentials,
         )
+        .with_logins(logins)
+        .with_host_gates(&self.hosts)
+        .with_storage_policy(policy, self.data_dir.clone())
         .with_in_place_writes(true)
         .with_streaming_probe(true);
 
         // Spawn task with cleanup
         let failure_db = self.db.clone();
         let failure_tx = self.event_tx.clone();
+        let session_logins = self.session_logins.clone();
+        let login_origins = self.login_origins.clone();
         let stopped = tokio_util::sync::CancellationToken::new();
         let stopped_for_cleanup = stopped.clone();
         let task_handle = tokio::spawn(async move {
             let _transfer = transfer;
-            let result = task.run().await;
+            // Whatever goes wrong, the download must not stay marked as running.
+            let result = std::panic::AssertUnwindSafe(task.run()).catch_unwind().await
+                .unwrap_or_else(|_| Err(DlmanError::Unknown("The download ended with an internal error.".into())));
             // Probe/setup errors happen before the task's transfer error handler.
             if let Err(error) = &result {
+                if let DlmanError::AuthenticationRequired { status, url, .. } = error {
+                    let origin = super::refresh::http_url(url).ok().map(|url| url.origin()).filter(|_| *status == 401);
+                    // A rejected login must not hide one that is saved afterwards.
+                    // Keep any that was entered since.
+                    if entered.as_ref().is_some_and(|(entered_for, ..)| Some(entered_for) == origin.as_ref()) {
+                        let mut logins = session_logins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if logins.get(&task_id) == entered.as_ref() {
+                            logins.remove(&task_id);
+                        }
+                    }
+                    let mut origins = login_origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match origin {
+                        Some(origin) => origins.insert(task_id, origin),
+                        None => origins.remove(&task_id),
+                    };
+                }
                 if !matches!(error, DlmanError::Paused | DlmanError::Cancelled) && failure_db.load_download(task_id).await.ok().flatten().is_some_and(|d| d.status == DownloadStatus::Downloading) {
                     let message = error.to_string();
                     let _ = failure_db.update_download_status(task_id, DownloadStatus::Failed, Some(message.clone())).await;
@@ -497,30 +587,55 @@ impl DownloadManager {
         Ok(())
     }
     
-    /// Pause a download
+    /// Pause a download. Returns once its progress is saved.
     pub async fn pause(&self, id: Uuid) -> Result<(), DlmanError> {
-        // Set pause flag immediately - the task will save progress and exit
-        if let Some(handle) = self.active_tasks.read().await.get(&id) {
-            handle.paused.store(true, std::sync::atomic::Ordering::Release);
-            info!("Signaled pause for download {}", id);
+        let stopped = self.signal_pause(id).await;
+        self.finish_pause(id, stopped).await
+    }
+
+    async fn signal_pause(&self, id: Uuid) -> Option<tokio_util::sync::CancellationToken> {
+        *self.pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(id).or_default() += 1;
+        let tasks = self.active_tasks.read().await;
+        let handle = tasks.get(&id)?;
+        handle.paused.store(true, std::sync::atomic::Ordering::Release);
+        info!("Signaled pause for download {}", id);
+        Some(handle.stopped.clone())
+    }
+
+    /// A running task records and announces its own end: it may complete or fail
+    /// before it notices the pause, and must not be marked as paused then.
+    async fn finish_pause(
+        &self,
+        id: Uuid,
+        stopped: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<(), DlmanError> {
+        if let Some(stopped) = stopped {
+            // A slow disk only delays the event.
+            let _ = tokio::time::timeout(STOP_PATIENCE, stopped.cancelled()).await;
+        } else if self.db.pause_idle_download(id).await? {
+            let _ = self.event_tx.send(CoreEvent::DownloadStatusChanged {
+                id,
+                status: DownloadStatus::Paused,
+                error: None,
+            });
+        } else if let Some(download) = self.db.load_download(id).await? {
+            // Correct whoever asked, without repeating the original event.
+            let _ = self.event_tx.send(CoreEvent::DownloadUpdated { download });
         }
-        
-        // Emit status change event immediately for responsive UI
-        let _ = self.event_tx.send(CoreEvent::DownloadStatusChanged {
-            id,
-            status: DownloadStatus::Paused,
-            error: None,
-        });
-        
-        // Update DB in background (non-blocking)
-        let db = self.db.clone();
-        tokio::spawn(async move {
-            if let Err(e) = db.update_download_status(id, DownloadStatus::Paused, None).await {
-                tracing::warn!("Failed to update pause status in DB: {}", e);
-            }
-        });
-        
         Ok(())
+    }
+
+    /// Wait for a paused or cancelled task to save its progress and end, so that
+    /// the next one starts from it.
+    async fn wait_until_stopped(&self, id: Uuid) -> Result<(), DlmanError> {
+        use std::sync::atomic::Ordering;
+        let stopping = self.active_tasks.read().await.get(&id)
+            .filter(|handle| handle.paused.load(Ordering::Acquire) || handle.cancelled.load(Ordering::Acquire))
+            .map(|handle| handle.stopped.clone());
+        let Some(stopped) = stopping else { return Ok(()) };
+        tokio::time::timeout(STOP_PATIENCE, stopped.cancelled()).await.map_err(|_| {
+            DlmanError::InvalidOperation("Download workers are still stopping. Try again shortly.".into())
+        })
     }
     
     /// Resume a download
@@ -533,40 +648,14 @@ impl DownloadManager {
         segment_count: u32,
         max_retries: u32,
         retry_delay_secs: u32,
-        credentials: Option<(String, String)>,
+        _credentials: Option<(String, String)>,
     ) -> Result<(), DlmanError> {
-        // Check if task is still running (might be if pause was very recent)
+        let pauses = self.pauses(id);
         let _admission = self.admission.enter()?;
-        {
-            let tasks = self.active_tasks.read().await;
-            if let Some(handle) = tasks.get(&id) {
-                if handle.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(DlmanError::InvalidOperation("Download workers are still stopping. Try again shortly.".into()));
-                }
-                // Task still running, just unpause
-                handle.paused.store(false, std::sync::atomic::Ordering::Release);
-                info!("Unpaused running download {}", id);
-                
-                // Update rate limiter with effective limit if provided
-                if let Some(limit) = effective_speed_limit {
-                    handle.rate_limiter.set_limit(limit).await;
-                }
-                
-                // Emit status change
-                let _ = self.event_tx.send(CoreEvent::DownloadStatusChanged {
-                    id,
-                    status: DownloadStatus::Downloading,
-                    error: None,
-                });
-                
-                // Update DB in background
-                let db = self.db.clone();
-                tokio::spawn(async move {
-                    let _ = db.update_download_status(id, DownloadStatus::Downloading, None).await;
-                });
-                
-                return Ok(());
-            }
+        self.wait_until_stopped(id).await?;
+        if self.is_active(id).await {
+            info!("Download {} is already running", id);
+            return Ok(());
         }
         
         // Task not running, need to start fresh
@@ -577,7 +666,7 @@ impl DownloadManager {
             .ok_or(DlmanError::NotFound(id))?;
         
         // Start the download with the effective speed limit
-        self.start(download, effective_speed_limit, segment_count, max_retries, retry_delay_secs, credentials).await?;
+        self.start_unless_paused(download, effective_speed_limit, segment_count, max_retries, retry_delay_secs, pauses).await?;
         
         Ok(())
     }
@@ -602,7 +691,13 @@ impl DownloadManager {
         }
         
         // Update status in DB
-        self.db.update_download_status(id, DownloadStatus::Cancelled, None).await?;
+        if !self.db.cancel_unfinished_download(id).await? {
+            // Correct whoever asked: it has completed in the meantime.
+            if let Some(download) = self.db.load_download(id).await? {
+                let _ = self.event_tx.send(CoreEvent::DownloadUpdated { download });
+            }
+            return Ok(());
+        }
         
         // Emit status change event
         let _ = self.event_tx.send(CoreEvent::DownloadStatusChanged {
@@ -617,10 +712,6 @@ impl DownloadManager {
     /// Delete a download
     pub async fn delete(&self, id: Uuid, delete_file: bool) -> Result<(), DlmanError> {
         let _operation = self.operation.lock().await;
-        // Load download info BEFORE canceling (so we can check original status)
-        let download = self.db.load_download(id).await?;
-        let originally_completed = download.as_ref().is_some_and(|download| download.status == DownloadStatus::Completed);
-        
         // Cancel if running
         self.cancel_locked(id).await?;
 
@@ -634,8 +725,9 @@ impl DownloadManager {
             // Also clean staging left by a process interruption during assembly.
             let staging = download.destination.join(format!(".{}.assembling", id));
             let _ = tokio::fs::remove_file(staging).await;
-            // Delete file if requested and was completed (check original status before cancel)
-            if delete_file && originally_completed {
+            // Delete the file if requested. A transfer that published it before it
+            // noticed the cancellation has still recorded its completion.
+            if delete_file && download.status == DownloadStatus::Completed {
                 let file_path = download.destination.join(&download.filename);
                 if file_path.exists() {
                     match tokio::fs::remove_file(&file_path).await {
@@ -667,12 +759,15 @@ impl DownloadManager {
                         let _ = tokio::fs::remove_file(&temp_path).await;
                     }
                 }
-                // Best-effort: drop the scratch dir if no other downloads' parts
-                // remain (remove_dir only succeeds when the directory is empty).
-                let _ = tokio::fs::remove_dir(cache_dir).await;
+                // Best-effort: drop the hidden folder if no other downloads' parts
+                // remain and no running download uses it.
+                super::scratch::remove_if_unused(cache_dir);
             }
         }
         
+        self.session_logins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+        self.login_origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+        self.pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
         // Delete from DB (always happens, even if file deletion failed)
         self.db.delete_download(id).await?;
         
@@ -718,8 +813,13 @@ impl DownloadManager {
         let ids: Vec<Uuid> = tasks.keys().copied().collect();
         drop(tasks);
         
+        // Signal all of them before waiting for the first.
+        let mut stopping = Vec::with_capacity(ids.len());
         for id in ids {
-            self.pause(id).await?;
+            stopping.push((id, self.signal_pause(id).await));
+        }
+        for (id, stopped) in stopping {
+            self.finish_pause(id, stopped).await?;
         }
         
         Ok(())
@@ -783,6 +883,7 @@ impl DownloadManager {
             // Set to paused first so resume logic works
             self.db.update_download_status(download.id, DownloadStatus::Paused, None).await?;
         }
+        remove_leftovers(&downloads);
         
         Ok(downloads)
     }

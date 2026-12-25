@@ -2,24 +2,78 @@
 
 use crate::error::DlmanError;
 use dlman_types::Segment;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub(super) const MIN_SPLIT_SIZE: u64 = 1024 * 1024;
+
+/// Pieces this small are worth a connection of their own only on slow links,
+/// where the donor would otherwise need [`SLOW_REMAINDER`] or longer.
+const MIN_SLOW_SPLIT_SIZE: u64 = 128 * 1024;
+const SLOW_REMAINDER: f64 = 4.0;
+
+/// The least to divide before the donor's rate is known. A connection starts
+/// slowly, so its first bytes say little about how long the rest will take.
+const MIN_UNMEASURED: u64 = 4 * MIN_SPLIT_SIZE;
 
 #[derive(Clone, Debug)]
 pub(super) struct WorkerSnapshot {
     pub segment: Segment,
     /// Set only after the worker has validated a bounded HTTP 206 response.
     pub ready: bool,
+    /// Whether the server accepted this attempt's request.
+    pub answered: bool,
+    /// The last byte the open response delivers, which is beyond the segment
+    /// when the segment was shortened or the response is the probe's.
+    pub reach: u64,
+    /// Whether data that arrived is waiting for its share of a speed limit.
+    pub limited: bool,
+    /// Whether the worker ended with a request that was not accepted.
+    pub refused: bool,
+    /// Whether the range is finished while its response goes on. The worker
+    /// waits to be told whether to continue into the next range.
+    pub at_end: bool,
+    /// How long the server took to accept a request of this worker.
+    pub answered_in: Option<Duration>,
+}
+
+/// What the coordinator may ask of a running worker.
+pub(super) enum Command {
+    Split(SplitCommand),
+    Extend(ExtendCommand),
+    /// Close the response, whose range is finished.
+    Finish,
+}
+
+/// Continue the open response into the following range, which must not have a
+/// worker. Bytes it has already are received again.
+pub(super) struct ExtendCommand {
+    pub neighbour: Segment,
+    pub reply: oneshot::Sender<Result<Option<Segment>, DlmanError>>,
+}
+
+/// The segment that takes over `neighbour`, if the open response reaches it.
+pub(super) fn extended(segment: &Segment, neighbour: &Segment, reach: u64) -> Option<Segment> {
+    let adjacent = !segment.is_unknown_size() && !neighbour.is_unknown_size()
+        && segment.end.checked_add(1) == Some(neighbour.start)
+        && neighbour.end >= neighbour.start;
+    if !adjacent || neighbour.end > reach || segment.complete || neighbour.complete {
+        return None;
+    }
+    let mut segment = segment.clone();
+    segment.end = neighbour.end;
+    Some(segment)
 }
 
 pub(super) struct SplitCommand {
     pub child_index: u32,
+    /// The least either side of the split must keep.
+    pub min_piece: u64,
     pub reply: oneshot::Sender<Result<Option<(Segment, Segment)>, DlmanError>>,
 }
 
 /// Divide only the unreceived tail, leaving the donor's saved prefix in place.
-pub(super) fn split_tail(segment: &Segment, child_index: u32) -> Option<(Segment, Segment)> {
+pub(super) fn split_tail(segment: &Segment, child_index: u32, min_piece: u64) -> Option<(Segment, Segment)> {
     if segment.complete
         || segment.is_unknown_size()
         || segment.end < segment.start
@@ -28,7 +82,7 @@ pub(super) fn split_tail(segment: &Segment, child_index: u32) -> Option<(Segment
         return None;
     }
     let remaining = segment.size().checked_sub(segment.downloaded)?;
-    if remaining < 2 * MIN_SPLIT_SIZE {
+    if remaining < 2 * min_piece {
         return None;
     }
     let next = segment.start.checked_add(segment.downloaded)?;
@@ -38,22 +92,38 @@ pub(super) fn split_tail(segment: &Segment, child_index: u32) -> Option<(Segment
     Some((donor, Segment::new(child_index, midpoint, segment.end)))
 }
 
-pub(super) fn largest_candidate<'a>(
-    snapshots: impl Iterator<Item = &'a WorkerSnapshot>,
-) -> Option<u32> {
-    snapshots
-        .filter(|snapshot| snapshot.ready)
-        .filter_map(|snapshot| {
-            let segment = &snapshot.segment;
-            if segment.complete || segment.is_unknown_size() || segment.end < segment.start {
-                return None;
-            }
-            let remaining = segment.size().checked_sub(segment.downloaded)?;
-            (remaining >= 2 * MIN_SPLIT_SIZE)
-                .then_some((remaining, std::cmp::Reverse(segment.index)))
+/// The bytes a worker still has to receive, if its range can be divided.
+fn divisible(snapshot: &WorkerSnapshot) -> Option<u64> {
+    let segment = &snapshot.segment;
+    if !snapshot.ready || segment.complete || segment.is_unknown_size() || segment.end < segment.start {
+        return None;
+    }
+    segment.size().checked_sub(segment.downloaded)
+}
+
+/// The range to divide next and the least each side must keep. Each worker
+/// comes with its rate in bytes per second, once that has settled. `setup` is
+/// what a new connection takes to be accepted.
+pub(super) fn split_candidate<'a>(
+    workers: impl Iterator<Item = (&'a WorkerSnapshot, Option<f64>)>,
+    setup: Duration,
+) -> Option<(u32, u64)> {
+    // A new connection also needs a few round trips to reach its speed.
+    let worthwhile = (3.0 * setup.as_secs_f64()).max(0.5);
+    workers
+        .filter_map(|(snapshot, rate)| {
+            let remaining = divisible(snapshot)?;
+            let (least, min_piece) = match rate.map(|rate| remaining as f64 / rate) {
+                None => (MIN_UNMEASURED, MIN_SPLIT_SIZE),
+                Some(left) if left < worthwhile => return None,
+                Some(left) if left >= SLOW_REMAINDER => (0, MIN_SLOW_SPLIT_SIZE),
+                Some(_) => (0, MIN_SPLIT_SIZE),
+            };
+            (remaining >= least.max(2 * min_piece))
+                .then_some((remaining, std::cmp::Reverse(snapshot.segment.index), min_piece))
         })
         .max()
-        .map(|(_, index)| index.0)
+        .map(|(_, index, min_piece)| (index.0, min_piece))
 }
 
 /// Check ownership independently of segment IDs or persisted row order.

@@ -594,7 +594,7 @@ async fn crash_full_part_rejected_before_replay_is_preserved() {
     db.update_segment_progress(id, 0, 8192, false).await.unwrap();
     assert!(matches!(task.run().await, Err(DlmanError::AuthenticationRequired { .. })));
     assert!(!root.path().join("output/payload.bin").exists());
-    assert_eq!(tokio::fs::read(&part).await.unwrap(), *fixture.body);
+    assert_eq!(tokio::fs::read(&part).await.unwrap(), fixture.body[..8192]);
     assert!(!db.load_download(id).await.unwrap().unwrap().segments[0].complete);
 }
 

@@ -14,8 +14,12 @@ pub use budgets::SpeedBudgets;
 mod segment_worker;
 mod segmentation;
 mod download_task;
+mod host_gate;
+pub use host_gate::HostGates;
 mod manager;
 mod retry;
+mod supervision;
+mod trial;
 pub(crate) mod scratch;
 #[cfg(test)]
 mod proxy_tests;

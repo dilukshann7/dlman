@@ -226,6 +226,7 @@ fn candidate(url: String) -> RefreshCandidate {
         url,
         source_page_url: None,
         cookies: None,
+        user_agent: None,
     }
 }
 
@@ -268,6 +269,7 @@ async fn verifies_segmented_partial_without_changing_identity_or_files() {
         candidate(fixture.url.clone()),
         directory.path(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -305,7 +307,8 @@ async fn rejects_unsafe_responses_and_preserves_partial_bytes() {
             download,
             candidate(fixture.url.clone()),
             directory.path(),
-            None
+            None,
+            None,
         )
         .await
         .is_err());
@@ -323,7 +326,8 @@ async fn rejects_same_size_changed_content_and_conflicting_strong_etag() {
         download.clone(),
         candidate(fixture.url.clone()),
         directory.path(),
-        None
+        None,
+        None,
     )
     .await
     .is_err());
@@ -334,7 +338,8 @@ async fn rejects_same_size_changed_content_and_conflicting_strong_etag() {
         download,
         candidate(fixture.url.clone()),
         directory.path(),
-        None
+        None,
+        None,
     )
     .await
     .is_err());
@@ -357,7 +362,8 @@ async fn missing_partial_does_not_become_a_fresh_download() {
         download,
         candidate(fixture.url.clone()),
         directory.path(),
-        None
+        None,
+        None,
     )
     .await
     .is_err());
@@ -379,6 +385,7 @@ async fn unknown_saved_size_is_resolved_by_exact_range_total() {
         download,
         candidate(fixture.url.clone()),
         directory.path(),
+        None,
         None,
     )
     .await
@@ -414,6 +421,7 @@ async fn zero_bytes_can_probe_a_server_without_range_support() {
         download,
         candidate(fixture.url.clone()),
         directory.path(),
+        None,
         None,
     )
     .await
@@ -455,6 +463,7 @@ async fn reservations_block_competing_controls_and_require_confirmation() {
             None,
             None,
             Some("session=secret".into()),
+            Some("Browser/1.0".into()),
         )
         .await
         .unwrap();
@@ -469,7 +478,7 @@ async fn reservations_block_competing_controls_and_require_confirmation() {
         download.url
     );
     assert!(manager
-        .capture_refresh_candidate("https://other.example/file".into(), None, None, None)
+        .capture_refresh_candidate("https://other.example/file".into(), None, None, None, None)
         .await
         .is_none());
     let released = manager
@@ -477,8 +486,35 @@ async fn reservations_block_competing_controls_and_require_confirmation() {
         .await
         .unwrap();
     assert_eq!(released.cookies.as_deref(), Some("session=secret"));
+    assert_eq!(released.user_agent.as_deref(), Some("Browser/1.0"));
     manager.cancel_refresh(session.session_id).await;
     assert!(manager.edit_guard(download.id).await.is_ok());
+}
+
+/// Some sites accept their cookies only from the browser that received them.
+#[tokio::test]
+async fn a_captured_address_keeps_the_browser_it_came_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let download = partial(directory.path()).await;
+    let manager = manager(directory.path(), &download).await;
+    let fixture = serve(data(), Mode::Range).await;
+    for (browser, expected) in [(Some("Browser/1.0"), "Browser/1.0"), (None, "Browser/1.0"), (Some("Browser/2.0"), "Browser/2.0")] {
+        fixture.requests.lock().await.clear();
+        let session = manager.begin_refresh(download.id).await.unwrap();
+        let captured = manager
+            .capture_refresh_candidate(fixture.url.clone(), None, None, Some("session=secret".into()), browser.map(Into::into))
+            .await
+            .unwrap();
+        manager
+            .refresh_address(session.session_id, None, Some(captured.candidate.unwrap().candidate_id))
+            .await
+            .unwrap();
+        let saved = manager.db().load_download(download.id).await.unwrap().unwrap();
+        assert_eq!(saved.user_agent.as_deref(), Some(expected));
+        let requests = fixture.requests.lock().await;
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|request| request.contains(expected)), "{requests:?}");
+    }
 }
 
 #[tokio::test]
@@ -826,7 +862,8 @@ async fn a_weak_validator_cannot_hide_conflicting_strong_sample_validators() {
         download,
         candidate(fixture.url.clone()),
         directory.path(),
-        None
+        None,
+        None,
     )
     .await
     .is_err());
@@ -883,9 +920,8 @@ async fn refreshing_url_never_certifies_uncommitted_full_part() {
         tokio::fs::write(path, &body).await.unwrap();
         let fixture = serve(body, Mode::Range).await;
         let result = verify_candidate(
-            &client(), download, candidate(fixture.url.clone()), directory.path(), None,
-        ).await.unwrap();
-        assert_eq!(result.segments[0].downloaded, data().len() as u64);
+            &client(), download, candidate(fixture.url.clone()), directory.path(), None, None).await.unwrap();
+        assert_eq!(result.segments[0].downloaded, 4096, "only saved progress is known to be on disk");
         assert!(!result.segments[0].complete, "a replacement URL's sample is not validated EOF");
     }
 }

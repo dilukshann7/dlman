@@ -10,8 +10,12 @@ HTTP validation, rate limiting, progress counters and events still operate on
 each accepted network chunk. Accepted bytes can temporarily be ahead of file
 length while buffered. Segment checkpoints never persist that lead:
 
-- Checkpoint, pause and cancellation: flush the buffer, sync the underlying
-  file, then save progress.
+- Checkpoint (every 2 s): flush the buffer, then sync the file and save progress
+  in the background while the response is still read, because an unread socket
+  closes its receive window. The next checkpoint and every step below first wait
+  for the one in progress, so an older state never replaces a newer one.
+- Pause and cancellation: flush the buffer, sync the underlying file, then save
+  progress.
 - Split: flush, sync, commit the donor/child ownership transaction, advance the
   rollback boundary, then acknowledge the split.
 - Rollback: flush, truncate, restore the file cursor, correct counters, sync and

@@ -2,7 +2,10 @@
 //!
 //! The configured `max_retries` / `retry_delay_seconds` describe a budget for
 //! *unproductive* failures: attempts that could not move the transfer forward
-//! (connection refused, DNS failure, server errors, stalls). Long downloads on
+//! (connection refused, DNS failure, server errors, stalls). Most of those are
+//! over within seconds, so the first attempts come sooner than the configured
+//! delay; the transfer still survives an outage of `max_retries` times that
+//! delay. Long downloads on
 //! flaky links are different: a stream that delivered a meaningful amount of
 //! data before it broke is reconnected almost immediately and does not consume
 //! the budget, so a multi-gigabyte transfer is not abandoned just because the
@@ -10,6 +13,7 @@
 
 use crate::error::DlmanError;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Bytes an attempt must add before its failure is treated as a transient
 /// interruption instead of a budgeted retry. Large enough that a server which
@@ -19,6 +23,11 @@ pub(crate) const PROGRESS_RESET_BYTES: u64 = 256 * 1024;
 
 /// Delay before reconnecting a stream that was making progress.
 const QUICK_RETRY: Duration = Duration::from_secs(1);
+
+/// Delay before the first retry of a stream that delivered nothing. Each further
+/// one waits `RAMP` times longer, up to the configured delay.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const RAMP: u32 = 4;
 
 /// Upper bound for a server-provided `Retry-After`, so a hostile or broken
 /// header cannot park a download for days.
@@ -37,9 +46,20 @@ pub(crate) enum RetryDecision {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RetryState {
     attempts: u32,
+    /// When the current streak of unproductive failures began.
+    since: Option<Instant>,
+    denials: u32,
 }
 
 impl RetryState {
+    /// Whether to repeat a request that was denied while the server is sending
+    /// other files. It may allow no more connections, or deny just this file;
+    /// a few attempts tell.
+    pub(crate) fn on_denial(&mut self) -> bool {
+        self.denials += 1;
+        self.denials <= 3
+    }
+
     /// Decide whether to retry after `error`, given how many bytes the failed
     /// attempt added to the range.
     pub(crate) fn on_failure(
@@ -56,15 +76,17 @@ impl RetryState {
         let server_hint = error.retry_after().map(|hint| hint.min(MAX_RETRY_AFTER));
         if progress >= PROGRESS_RESET_BYTES && server_hint.is_none() {
             // The stream was flowing: reconnect quickly and start a new streak.
-            self.attempts = 0;
+            *self = Self::default();
             return RetryDecision::Retry(QUICK_RETRY.min(configured));
         }
-        if self.attempts >= max_retries {
+        let now = Instant::now();
+        let streak = now - *self.since.get_or_insert(now);
+        if self.attempts >= max_retries && streak >= configured.saturating_mul(max_retries) {
             return RetryDecision::GiveUp;
         }
+        let ramp = FIRST_RETRY.saturating_mul(RAMP.saturating_pow(self.attempts)).min(configured);
         self.attempts += 1;
-        let base = server_hint.map_or(configured, |hint| hint.max(configured));
-        RetryDecision::Retry(with_jitter(base))
+        RetryDecision::Retry(with_jitter(server_hint.map_or(ramp, |hint| hint.max(ramp))))
     }
 }
 
@@ -100,7 +122,7 @@ pub(crate) fn retry_after_header(response: &reqwest::Response) -> Option<u64> {
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after)
-        .map(|delay| delay.as_secs())
+        .map(|delay| delay.min(MAX_RETRY_AFTER).as_secs())
 }
 
 #[cfg(test)]
@@ -111,8 +133,8 @@ mod tests {
         DlmanError::IncompleteTransfer
     }
 
-    #[test]
-    fn unproductive_failures_consume_the_configured_budget() {
+    #[tokio::test]
+    async fn unproductive_failures_consume_the_configured_budget() {
         let mut state = RetryState::default();
         for _ in 0..3 {
             assert_eq!(
@@ -123,8 +145,24 @@ mod tests {
         assert_eq!(state.on_failure(&network_like(), 0, 3, 0), RetryDecision::GiveUp);
     }
 
-    #[test]
-    fn productive_failures_reconnect_quickly_and_reset_the_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn early_retries_come_sooner_without_shortening_the_tolerated_outage() {
+        let mut state = RetryState::default();
+        let started = Instant::now();
+        let mut waits = Vec::new();
+        while let RetryDecision::Retry(wait) = state.on_failure(&network_like(), 0, 5, 30) {
+            waits.push(wait.as_secs());
+            tokio::time::advance(wait).await;
+        }
+        assert_eq!(waits[..2], [1, 4]);
+        assert!((16..=17).contains(&waits[2]), "{waits:?}");
+        assert!(waits[3..].iter().all(|wait| (30..=33).contains(wait)), "{waits:?}");
+        let outage = started.elapsed();
+        assert!(outage >= Duration::from_secs(150) && outage < Duration::from_secs(190), "{outage:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn productive_failures_reconnect_quickly_and_reset_the_budget() {
         let mut state = RetryState::default();
         assert!(matches!(state.on_failure(&network_like(), 0, 1, 30), RetryDecision::Retry(_)));
         // Budget is spent, but the next failure followed real progress.
@@ -134,18 +172,19 @@ mod tests {
         );
         // The streak restarted, so one more unproductive retry is allowed.
         assert!(matches!(state.on_failure(&network_like(), 10, 1, 30), RetryDecision::Retry(_)));
+        tokio::time::advance(Duration::from_secs(30)).await;
         assert_eq!(state.on_failure(&network_like(), 10, 1, 30), RetryDecision::GiveUp);
     }
 
-    #[test]
-    fn small_progress_does_not_reset_the_budget() {
+    #[tokio::test]
+    async fn small_progress_does_not_reset_the_budget() {
         let mut state = RetryState::default();
         assert!(matches!(state.on_failure(&network_like(), 8192, 1, 0), RetryDecision::Retry(_)));
         assert_eq!(state.on_failure(&network_like(), 8192, 1, 0), RetryDecision::GiveUp);
     }
 
-    #[test]
-    fn permanent_errors_are_never_retried() {
+    #[tokio::test]
+    async fn permanent_errors_are_never_retried() {
         let mut state = RetryState::default();
         let error = DlmanError::ServerError { status: 404, message: String::new() };
         assert_eq!(state.on_failure(&error, PROGRESS_RESET_BYTES, 5, 0), RetryDecision::GiveUp);
@@ -153,8 +192,8 @@ mod tests {
         assert_eq!(state.on_failure(&auth, 0, 5, 0), RetryDecision::GiveUp);
     }
 
-    #[test]
-    fn throttling_honors_retry_after_within_bounds() {
+    #[tokio::test]
+    async fn throttling_honors_retry_after_within_bounds() {
         let mut state = RetryState::default();
         let throttled = DlmanError::Throttled { status: 429, retry_after: Some(7) };
         let RetryDecision::Retry(delay) = state.on_failure(&throttled, 0, 5, 0) else { panic!("expected retry") };

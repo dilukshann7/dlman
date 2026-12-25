@@ -51,6 +51,10 @@ pub enum DlmanError {
     #[error("Server truncated the requested segment.")]
     IncompleteTransfer,
 
+    /// A 200 answer where part of the file was requested.
+    #[error("Server ignored a segmented range; partial data was preserved.")]
+    RangeIgnored,
+
     /// The server asked us to slow down (HTTP 429) or is temporarily
     /// unavailable (HTTP 503). `retry_after` is its hint, in seconds.
     #[error("Server is busy or rate-limiting downloads (HTTP {status})")]
@@ -79,6 +83,21 @@ impl DlmanError {
             DlmanError::AuthenticationRequired { .. } => false,
             _ => false,
         }
+    }
+
+    /// Whether this may be the answer to one request too many, or that of a single
+    /// node, rather than a verdict on the file. Applies to requests that were not
+    /// accepted; hosts are inventive in how they refuse those.
+    pub(crate) fn may_concern_one_request(&self) -> bool {
+        match self {
+            DlmanError::AuthenticationRequired { status, .. } => *status != 401,
+            DlmanError::ServerError { .. } | DlmanError::RangeIgnored | DlmanError::InvalidOperation(_) => true,
+            _ => self.is_retryable(),
+        }
+    }
+
+    pub(crate) fn is_denial(&self) -> bool {
+        matches!(self, DlmanError::AuthenticationRequired { status: 403, .. })
     }
 
     /// Server-provided delay before the next attempt, if any.

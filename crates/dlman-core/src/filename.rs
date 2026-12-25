@@ -52,6 +52,21 @@ pub fn resolve_filename(
     ensure_extension(name, content_type)
 }
 
+/// Whether `name` says no more than the address does: its last path segment or
+/// [`DEFAULT_FILENAME`], perhaps with a number or an extension added by DLMan.
+pub fn is_guess(name: &str, url: &str) -> bool {
+    let guess = url::Url::parse(url).ok()
+        .and_then(|url| filename_from_url(&url))
+        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
+    let (stem, extension) = split_stem_ext(name);
+    let (guessed_stem, guessed_extension) = split_stem_ext(&guess);
+    let numbered = stem.strip_prefix(guessed_stem).is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix(" (").and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    numbered && (guessed_extension.is_none() || extension == guessed_extension)
+}
+
 /// Extract the filename from a `Content-Disposition` header value.
 ///
 /// Handles the quoted, unquoted, and RFC 5987 extended (`filename*=`) forms.

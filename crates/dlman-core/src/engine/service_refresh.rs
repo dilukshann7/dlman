@@ -13,6 +13,7 @@ pub struct ReleasedRefreshCapture {
     pub referrer: Option<String>,
     pub filename: Option<String>,
     pub cookies: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 impl DownloadManager {
@@ -91,6 +92,7 @@ impl DownloadManager {
         referrer: Option<String>,
         filename: Option<String>,
         cookies: Option<String>,
+        user_agent: Option<String>,
     ) -> Option<RefreshSessionInfo> {
         if !ordinary_url(&url) {
             return None;
@@ -108,6 +110,7 @@ impl DownloadManager {
             },
             url,
             cookies,
+            user_agent: user_agent.filter(|value| valid_user_agent(value)),
             source_page_url: referrer.filter(|value| http_url(value).is_ok()),
         };
         session.info.candidate = Some(candidate.info.clone());
@@ -142,6 +145,7 @@ impl DownloadManager {
             referrer: candidate.source_page_url,
             filename: candidate.info.filename,
             cookies: candidate.cookies,
+            user_agent: candidate.user_agent,
         })
     }
 
@@ -189,6 +193,7 @@ impl DownloadManager {
                         } else {
                             None
                         },
+                        user_agent: None,
                         source_page_url: download.source_page_url.clone(),
                     }
                 }
@@ -209,13 +214,17 @@ impl DownloadManager {
         };
         let result: Result<Download, DlmanError> = async {
             let cache_dir = self.resolve_temp_dir(&download).await;
-            let credentials = self
-                .db
-                .find_credentials_for_url(&candidate.url)
-                .await?
-                .into_iter()
-                .find(|credential| credential.enabled)
-                .map(|credential| (credential.username, credential.password));
+            let credentials = match self.session_login(download.id, &candidate.url) {
+                Some(login) => Some(login),
+                None => self
+                    .db
+                    .find_credentials_for_url(&candidate.url)
+                    .await?
+                    .into_iter()
+                    .find(|credential| credential.enabled)
+                    .map(|credential| (credential.username, credential.password)),
+            };
+            let logins = self.logins(download.id).await?;
             let updated = tokio::time::timeout(
                 std::time::Duration::from_secs(90),
                 verify_candidate(
@@ -224,6 +233,7 @@ impl DownloadManager {
                     candidate,
                     &cache_dir,
                     credentials.as_ref(),
+                    Some(&logins),
                 ),
             )
             .await

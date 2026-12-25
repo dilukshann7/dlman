@@ -25,6 +25,9 @@ mod dynamic_tests;
 #[path = "transfer_tests.rs"]
 mod transfer_tests;
 #[cfg(test)]
+#[path = "adverse_tests.rs"]
+mod adverse_tests;
+#[cfg(test)]
 #[path = "throughput_bench.rs"]
 mod throughput_bench;
 use tracing::{error, info, warn};
@@ -53,7 +56,7 @@ pub(crate) fn resolve_segment_cache_dir(
     size: Option<u64>,
 ) -> PathBuf {
     let appdata_scratch = || app_data_dir.join("temp");
-    let destination_scratch = || destination.join(".dlman-cache");
+    let destination_scratch = || destination.join(super::scratch::HIDDEN_DIR);
 
     match policy.mode.as_str() {
         // Keep partial data next to the final file, on the destination
@@ -68,12 +71,16 @@ pub(crate) fn resolve_segment_cache_dir(
             Some(p) if !p.as_os_str().is_empty() => p.clone(),
             _ => appdata_scratch(),
         },
-        // "auto" (default): prefer the fast system-disk scratch, but fall back to
-        // the destination when the system disk can't safely hold the download.
+        // "auto" (default): the destination's own volume when it is another local
+        // SSD, so the finished file is not copied from one disk to the other.
+        // Otherwise prefer the fast system-disk scratch, but fall back to the
+        // destination when the system disk can't safely hold the download.
         // This fixes the slow-HDD regression (#10) for typical downloads without
         // reintroducing the system-disk-full failure on huge ones (#7).
         _ => {
-            if appdata_has_room_for(app_data_dir, size) {
+            if !super::scratch::on_separate_fast_drive(destination, app_data_dir)
+                && appdata_has_room_for(app_data_dir, size)
+            {
                 appdata_scratch()
             } else {
                 destination_scratch()
@@ -92,7 +99,7 @@ pub(crate) fn candidate_cache_dirs(
     app_data_dir: &Path,
 ) -> Vec<PathBuf> {
     let mut dirs = vec![
-        destination.join(".dlman-cache"),
+        destination.join(super::scratch::HIDDEN_DIR),
         app_data_dir.join("temp"),
     ];
     if let Some(p) = &policy.custom_path {
@@ -125,6 +132,11 @@ fn appdata_has_room_for(app_data_dir: &Path, size: Option<u64>) -> bool {
 pub struct DownloadTask {
     pub download: Download,
     temp_dir: PathBuf,
+    /// Keeps `temp_dir` from being removed by other downloads that finish.
+    scratch: Option<super::scratch::ScratchDir>,
+    /// The storage policy and application folder, to choose again once the size
+    /// is known.
+    storage: Option<(TempStorageSettings, PathBuf)>,
     client: Client,
     rate_limiter: RateLimiter,
     db: DownloadDatabase,
@@ -140,6 +152,10 @@ pub struct DownloadTask {
     retry_delay_secs: u32,
     /// Optional credentials for authenticated downloads
     credentials: Option<(String, String)>,
+    /// For other sites that redirects lead to.
+    logins: Arc<super::refresh::Logins>,
+    /// Seconds a transfer must have left to try a single connection.
+    trial_after: f64,
     /// How this transfer's partial bytes are stored; decided before workers start.
     layout: super::scratch::Layout,
     /// Whether a fresh multi-range transfer may write into one in-place file.
@@ -147,8 +163,17 @@ pub struct DownloadTask {
     /// Whether the probe is a `GET bytes=0-` whose body becomes the first range.
     streaming_probe: bool,
     /// The probe's open `bytes=0-` response, continued by the first range.
-    opening: Option<(reqwest::Response, u64)>,
+    opening: Option<super::segment_worker::Opening>,
+    /// Where requests go once the address's redirects are known.
+    route: Arc<super::refresh::Route>,
+    /// This download's share of the connections its host allows.
+    host: Arc<super::host_gate::HostShare>,
+    /// Syncs shared by the ranges of an in-place file.
+    syncs: Arc<super::scratch::SyncGroup>,
 }
+
+/// How often a download asks a host whose connections are all in use.
+pub(super) const BUSY_HOST: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl DownloadTask {
     /// Create a new download task.
@@ -200,10 +225,14 @@ impl DownloadTask {
             download.downloaded
         };
         let total_downloaded = Arc::new(AtomicU64::new(initial_downloaded));
+        let route = super::refresh::Route::resuming(&download.url, download.final_url.as_deref());
+        let host = super::HostGates::default().join(&download.url);
         
         Self {
             download,
             temp_dir,
+            scratch: None,
+            storage: None,
             client,
             rate_limiter,
             db,
@@ -215,11 +244,32 @@ impl DownloadTask {
             max_retries,
             retry_delay_secs,
             credentials,
+            logins: Default::default(),
+            trial_after: super::trial::WORTH_A_TRIAL,
             layout: super::scratch::Layout::Parts,
             in_place: false,
             streaming_probe: false,
             opening: None,
+            route: Arc::new(route),
+            host: Arc::new(host),
+            syncs: Arc::default(),
         }
+    }
+
+    /// Share what is learned about each host's connection limit.
+    pub(crate) fn with_storage_policy(mut self, policy: TempStorageSettings, app_data_dir: PathBuf) -> Self {
+        self.storage = Some((policy, app_data_dir));
+        self
+    }
+
+    pub fn with_host_gates(mut self, gates: &super::HostGates) -> Self {
+        self.host = Arc::new(gates.join(&self.download.url));
+        self
+    }
+
+    pub(crate) fn with_logins(mut self, logins: super::refresh::Logins) -> Self {
+        self.logins = Arc::new(logins);
+        self
     }
 
     /// Probe with the first range's own request instead of a separate HEAD.
@@ -270,7 +320,6 @@ impl DownloadTask {
         }
         
         // Update status to downloading
-        self.download.segment_cache_dir = Some(self.temp_dir.clone());
         self.download.status = DownloadStatus::Downloading;
         self.db.update_download_status(self.download.id, DownloadStatus::Downloading, None).await?;
         self.emit_status_change(DownloadStatus::Downloading, None).await;
@@ -278,9 +327,17 @@ impl DownloadTask {
         // Ensure the scratch directory exists before any segment worker writes
         // to it. Its location is chosen by the user's temp-storage policy (see
         // resolve_segment_cache_dir) and threaded in as self.temp_dir.
-        if let Err(e) = tokio::fs::create_dir_all(&self.temp_dir).await {
-            error!("Failed to create scratch directory {:?}: {}", self.temp_dir, e);
-            return Err(DlmanError::Io(e));
+        match super::scratch::ScratchDir::open(self.temp_dir.clone()).await {
+            Ok(scratch) => self.scratch = Some(scratch),
+            Err(e) => {
+                error!("Failed to create scratch directory {:?}: {}", self.temp_dir, e);
+                return Err(DlmanError::Io(e));
+            }
+        }
+        // Recorded before any file exists there: a resume looks nowhere else.
+        if self.download.segment_cache_dir.as_ref() != Some(&self.temp_dir) {
+            self.db.update_segment_cache_dir(self.download.id, &self.temp_dir).await?;
+            self.download.segment_cache_dir = Some(self.temp_dir.clone());
         }
 
         // Emit initial progress so UI shows current state immediately
@@ -296,10 +353,13 @@ impl DownloadTask {
         // If no segments, probe URL and initialize them
         if self.download.segments.is_empty() {
             info!("No segments found, initializing...");
-            match self.initialize_transfer().await {
+            match self.initialize_with_retries().await {
                 // A stop during the probe is reported by the flag checks below.
                 Ok(()) | Err(DlmanError::Paused) | Err(DlmanError::Cancelled) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.request_credentials(&error);
+                    return Err(error);
+                }
             }
 
             // Check for pause/cancel after probe (which might have taken time)
@@ -352,17 +412,7 @@ impl DownloadTask {
                     self.emit_status_change(DownloadStatus::Cancelled, None).await;
                     return Ok(());
                 } else {
-                    // Check if this is an authentication error — emit credential required event
-                    if let DlmanError::AuthenticationRequired { ref domain, ref url, status } = e {
-                        info!("Download requires authentication for domain: {}", domain);
-                        let _ = self.event_tx.send(CoreEvent::CredentialRequired {
-                            download_id: self.download.id,
-                            domain: domain.clone(),
-                            url: url.clone(),
-                            status_code: status,
-                        });
-                    }
-                    
+                    self.request_credentials(&e);
                     error!("Download failed: {} - {}", self.download.filename, e);
                     self.download.status = DownloadStatus::Failed;
                     let error_msg = e.to_string();
@@ -435,13 +485,29 @@ impl DownloadTask {
         Ok(())
     }
     
+    /// Ask the user for a login if that is what the server wants.
+    fn request_credentials(&self, error: &DlmanError) {
+        if let DlmanError::AuthenticationRequired { domain, url, status } = error {
+            info!("Download requires authentication for domain: {}", domain);
+            let _ = self.event_tx.send(CoreEvent::CredentialRequired {
+                download_id: self.download.id,
+                domain: domain.clone(),
+                url: url.clone(),
+                status_code: *status,
+            });
+        }
+    }
+
     /// Download with a single segment
     async fn download_single_segment(&mut self) -> Result<(), DlmanError> {
         let mut retry = super::retry::RetryState::default();
-        loop {
+        // Kept across attempts, so that a reconnect does not reset the speed.
+        let mut reporter = self.spawn_progress_reporter();
+        let result = loop {
+            let size = self.download.size;
             let before = self.download.segments.first().map_or(0, |segment| segment.downloaded);
             let error = match self.download_single_attempt().await {
-                Ok(()) => return Ok(()),
+                Ok(()) => break Ok(()),
                 Err(error) => error,
             };
             // The worker checkpoints before returning. Reload only its range
@@ -449,42 +515,114 @@ impl DownloadTask {
             let saved = self
                 .db
                 .load_download(self.download.id)
-                .await?
-                .ok_or(DlmanError::NotFound(self.download.id))?;
+                .await
+                .and_then(|saved| saved.ok_or(DlmanError::NotFound(self.download.id)));
+            let saved = match saved {
+                Ok(saved) => saved,
+                Err(error) => break Err(error),
+            };
             self.download.segments = saved.segments;
             self.download.size = saved.size;
-            self.reconcile_segments().await?;
-            self.publish_range_map().await?;
+            if let Err(error) = self.reconcile_segments().await {
+                break Err(error);
+            }
+            if let Err(error) = self.publish_range_map().await {
+                break Err(error);
+            }
+            if self.download.size != size {
+                reporter.abort();
+                reporter = self.spawn_progress_reporter();
+            }
             let after = self.download.segments.first().map_or(0, |segment| segment.downloaded);
-            let wait = match retry.on_failure(
-                &error,
-                after.saturating_sub(before),
-                self.max_retries,
-                self.retry_delay_secs,
-            ) {
+            let wait = match self.after_failure(&mut retry, &error, after.saturating_sub(before)) {
                 super::retry::RetryDecision::Retry(wait) => wait,
-                super::retry::RetryDecision::GiveUp => return Err(error),
+                super::retry::RetryDecision::GiveUp => break Err(error),
             };
             warn!(
                 "Download {} interrupted ({}); retrying in {:.1}s",
                 self.download.id, error, wait.as_secs_f64()
             );
-            let delay = tokio::time::sleep(wait);
-            tokio::pin!(delay);
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-            loop {
-                if self.paused.load(Ordering::Acquire) {
-                    self.cancelled.store(true, Ordering::Release);
-                    return Err(DlmanError::Paused);
-                }
-                if self.cancelled.load(Ordering::Acquire) {
-                    return Err(DlmanError::Cancelled);
-                }
-                tokio::select! {
-                    _ = &mut delay => break,
-                    _ = tick.tick() => {}
-                }
+            if let Err(error) = self.wait_to_retry(wait).await {
+                break Err(error);
             }
+        };
+        reporter.abort();
+        let _ = reporter.await;
+        result
+    }
+
+    /// Whether a request was refused because other downloads hold every connection
+    /// the host allows. They give one up if they have several; otherwise this
+    /// download waits for them to finish.
+    pub(super) fn waits_for_other_downloads(&self, error: &DlmanError) -> bool {
+        // A denial may just as well mean that this link has expired. Unless the
+        // host is known to deny connections that are too many, others keep theirs:
+        // with links of the same age they could not open them again.
+        if !error.is_retryable() && !(error.is_denial() && self.host.denies_excess()) {
+            return false;
+        }
+        self.host.refused(error.retry_after());
+        self.host.is_overbooked()
+    }
+
+    /// Decide how to continue after a failure while this download has no other
+    /// connection that delivers.
+    fn after_failure(
+        &self,
+        retry: &mut super::retry::RetryState,
+        error: &DlmanError,
+        progress: u64,
+    ) -> super::retry::RetryDecision {
+        const DENIED: std::time::Duration = std::time::Duration::from_secs(2);
+        if progress == 0 {
+            if self.waits_for_other_downloads(error) {
+                return super::retry::RetryDecision::Retry(BUSY_HOST);
+            }
+            // The host may allow one more in a moment, or notice late that
+            // another connection is closed.
+            let excess = self.host.is_serving() || self.host.denies_excess();
+            if error.is_denial() && excess && retry.on_denial() {
+                return super::retry::RetryDecision::Retry(DENIED);
+            }
+        }
+        retry.on_failure(error, progress, self.max_retries, self.retry_delay_secs)
+    }
+
+    /// Wait before another attempt, ending early for a pause or cancellation.
+    async fn wait_to_retry(&self, wait: std::time::Duration) -> Result<(), DlmanError> {
+        let delay = tokio::time::sleep(wait);
+        tokio::pin!(delay);
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            if self.paused.load(Ordering::Acquire) {
+                return Err(DlmanError::Paused);
+            }
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(DlmanError::Cancelled);
+            }
+            tokio::select! {
+                _ = &mut delay => return Ok(()),
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
+    /// Probe the address, repeating it after transient failures.
+    async fn initialize_with_retries(&mut self) -> Result<(), DlmanError> {
+        let mut retry = super::retry::RetryState::default();
+        let configured = (self.max_retries, self.retry_delay_secs);
+        loop {
+            let Err(error) = self.initialize_transfer().await else { return Ok(()) };
+            // A mistyped address fails like a short outage does, so report that
+            // sooner. A busy server is known to exist and gets the full budget.
+            if !matches!(error, DlmanError::Throttled { .. }) {
+                (self.max_retries, self.retry_delay_secs) = (configured.0.min(3), configured.1.min(5));
+            }
+            let decision = self.after_failure(&mut retry, &error, 0);
+            (self.max_retries, self.retry_delay_secs) = configured;
+            let super::retry::RetryDecision::Retry(wait) = decision else { return Err(error) };
+            warn!("Probe of {} failed ({}); retrying in {:.1}s", self.download.id, error, wait.as_secs_f64());
+            self.wait_to_retry(wait).await?;
         }
     }
 
@@ -514,21 +652,18 @@ impl DownloadTask {
             self.credentials.clone(),
             self.download.cookies.clone(),
         ).with_http_context(self.download.size, self.download.etag.clone(), self.download.source_page_url.clone(), super::refresh::expects_html(&self.download.filename));
-        let worker = if self.layout == super::scratch::Layout::InPlace { worker.in_place(&self.temp_dir) } else { worker };
+        let worker = worker.with_route(self.route.clone(), self.host.clone())
+            .with_user_agent(self.download.user_agent.clone())
+            .with_logins(self.logins.clone())
+            .with_resume_support(self.download.supports_range, self.download.last_modified.clone());
+        let worker = if self.layout == super::scratch::Layout::InPlace { worker.in_place(&self.temp_dir, self.syncs.clone()) } else { worker };
         let worker = match self.opening.take() {
-            Some((response, end)) => worker.with_opening(response, end),
+            Some(opening) => worker.with_opening(opening),
             None => worker,
         };
         
-        // Start progress reporter
-        let progress_handle = self.spawn_progress_reporter();
-        
         // Run segment worker
         let result = worker.run().await;
-        
-        // Stop progress reporter
-        progress_handle.abort();
-        let _ = progress_handle.await;
         
         // Handle result - update size if discovered
         match result {
@@ -566,55 +701,35 @@ impl DownloadTask {
         let db = self.db.clone();
         
         tokio::spawn(async move {
-            // Rolling speed calculation with exponential moving average
-            // Use a sliding window for more stable measurements
-            let mut speed_samples: Vec<f64> = Vec::with_capacity(10);
-            let mut last_downloaded = total_downloaded.load(Ordering::Acquire);
-            let mut last_time = std::time::Instant::now();
-            let mut smoothed_speed: f64 = 0.0;
-            let alpha = 0.15; // Lower alpha = smoother speed display (was 0.3)
-            let mut last_db_save = std::time::Instant::now();
+            // The speed is what arrived in the last few seconds over the time it
+            // took, so it is right from the first sample on.
+            const WINDOW: usize = 10;
+            let now = std::time::Instant::now();
+            let mut samples = std::collections::VecDeque::with_capacity(WINDOW + 1);
+            samples.push_back((now, total_downloaded.load(Ordering::Acquire)));
+            let mut last_db_save = now;
             
             while !cancelled.load(Ordering::Acquire) {
                 // Update every 500ms for smooth UI without flooding
                 tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
                 
-                // Skip if paused
-                if paused.load(Ordering::Acquire) {
-                    last_time = std::time::Instant::now();
-                    last_downloaded = total_downloaded.load(Ordering::Acquire);
-                    speed_samples.clear();
-                    smoothed_speed = 0.0;
-                    continue;
-                }
-                
                 let now = std::time::Instant::now();
                 let downloaded = total_downloaded.load(Ordering::Acquire);
-                let elapsed = now.duration_since(last_time).as_secs_f64();
-                
-                // Calculate instant speed
-                let instant_speed = if elapsed > 0.0 {
-                    (downloaded.saturating_sub(last_downloaded)) as f64 / elapsed
-                } else {
-                    0.0
-                };
-                
-                // Store sample in sliding window (last 10 samples = 5 seconds)
-                speed_samples.push(instant_speed);
-                if speed_samples.len() > 10 {
-                    speed_samples.remove(0);
+                // Start over after a pause, or when a transfer that cannot resume
+                // begins again from zero.
+                let restarted = samples.back().is_some_and(|(_, last)| downloaded < *last);
+                if paused.load(Ordering::Acquire) || restarted {
+                    samples.clear();
+                    samples.push_back((now, downloaded));
+                    continue;
                 }
-                
-                // Use windowed average combined with EMA for stability
-                let window_avg = if !speed_samples.is_empty() {
-                    speed_samples.iter().sum::<f64>() / speed_samples.len() as f64
-                } else {
-                    instant_speed
-                };
-                
-                // Apply exponential moving average to windowed average for smooth speed
-                smoothed_speed = alpha * window_avg + (1.0 - alpha) * smoothed_speed;
-                let speed = smoothed_speed as u64;
+                samples.push_back((now, downloaded));
+                if samples.len() > WINDOW + 1 {
+                    samples.pop_front();
+                }
+                let (since, base) = samples[0];
+                let elapsed = now.duration_since(since).as_secs_f64();
+                let speed = if elapsed > 0.0 { ((downloaded - base) as f64 / elapsed) as u64 } else { 0 };
                 
                 // Calculate ETA
                 let eta = if speed > 0 && total_size.is_some() {
@@ -638,9 +753,6 @@ impl DownloadTask {
                     let _ = db.update_download_progress(download_id, downloaded).await;
                     last_db_save = std::time::Instant::now();
                 }
-                
-                last_downloaded = downloaded;
-                last_time = now;
             }
         })
     }
@@ -665,8 +777,11 @@ impl DownloadTask {
             _ = stopped => return Err(DlmanError::Paused),
         };
         if supports_range && self.download.size.unwrap_or(0) > 1024 * 1024 && self.segment_count > 1 {
-            // Multi-segment download
-            let num_segments = self.segment_count as usize;
+            // Multi-segment download. Small files are not worth many connections;
+            // further ranges are split off while the transfer runs.
+            const WORTH_A_CONNECTION: u64 = 2 * 1024 * 1024;
+            let num_segments = (self.download.size.unwrap_or(0) / WORTH_A_CONNECTION)
+                .clamp(1, self.segment_count.into()) as usize;
             self.download.segments = self.calculate_segments(num_segments);
             info!("Initialized {} segments", num_segments);
         } else {
@@ -691,20 +806,18 @@ impl DownloadTask {
     /// round trip earlier than a separate HEAD request. Servers that reject the
     /// request fall back to the HEAD probe.
     async fn probe_url(&mut self) -> Result<bool, DlmanError> {
-        let response = super::refresh::send_scoped(&self.client, reqwest::Method::GET,
-            &self.download.url, self.download.cookies.as_deref(), self.credentials.as_ref(),
-            self.download.source_page_url.as_deref(), Some("bytes=0-"), None).await?;
+        let mut connection = self.host.connect();
+        let response = self.route.send(&self.client, reqwest::Method::GET,
+            self.request_context(), Some("bytes=0-"), None).await?;
         let status = response.status();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            let domain = url::Url::parse(&self.download.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_string()))
-                .unwrap_or_else(|| "unknown".to_string());
-            return Err(DlmanError::AuthenticationRequired {
-                domain,
-                url: self.download.url.clone(),
+        if matches!(status.as_u16(), 429 | 503) {
+            return Err(DlmanError::Throttled {
                 status: status.as_u16(),
+                retry_after: super::retry::retry_after_header(&response),
             });
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(super::refresh::login_required(&response, &self.download.url));
         }
         // 416 (empty files), 405/501 and other refusals keep the old probe.
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -719,21 +832,30 @@ impl DownloadTask {
         let final_url = response.url().to_string();
         let (supports_range, requested_end) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             match content_range.as_deref().map(super::refresh::parse_content_range) {
-                Some(Ok((0, end, total))) if end.checked_add(1) == Some(total) => {
+                // Servers may answer less than the whole file; the worker then
+                // requests the rest.
+                Some(Ok((0, end, total))) if end + 1 == total || end >= 64 * 1024 => {
                     self.download.size = Some(total);
-                    (true, end)
+                    (true, total - 1)
                 }
-                // A partial answer that does not cover the whole file: probe again.
-                _ => {
+                // An answer that says nothing about the file: probe again.
+                Some(Ok(_)) => {
                     drop(response);
                     return self.probe_with_head().await;
                 }
+                // Ranges answered this way cannot be used.
+                _ => {
+                    drop(response);
+                    self.probe_with_head().await?;
+                    self.download.supports_range = false;
+                    return Ok(false);
+                }
             }
         } else {
-            // The server ignored the range: this response is the only stream.
-            if self.download.size.is_none() {
-                self.download.size = response.content_length();
-            }
+            // The server ignored the range: this response is the only stream. It
+            // knows better than an earlier probe, which may have been answered
+            // with a login or error page.
+            self.download.size = response.content_length();
             let end = match self.download.size {
                 Some(size) if size > 0 => size - 1,
                 _ => u64::MAX,
@@ -745,35 +867,55 @@ impl DownloadTask {
         if final_url != self.download.url {
             self.download.final_url = Some(final_url);
         }
+        self.adopt_server_name(response.headers()).await?;
         self.download.supports_range = supports_range;
-        self.opening = Some((response, requested_end));
+        connection.serving();
+        self.opening = Some(super::segment_worker::Opening { response, end: requested_end, connection });
         Ok(supports_range)
+    }
+
+    fn request_context(&self) -> super::refresh::RequestContext<'_> {
+        super::refresh::RequestContext {
+            cookies: self.download.cookies.as_deref(),
+            credentials: self.credentials.as_ref(),
+            referrer: self.download.source_page_url.as_deref(),
+            user_agent: self.download.user_agent.as_deref(),
+            logins: Some(&self.logins),
+        }
+    }
+
+    /// Use the name the server gives, if the current one was only guessed from
+    /// the address because nobody knew better when the download was added.
+    async fn adopt_server_name(&mut self, headers: &reqwest::header::HeaderMap) -> Result<(), DlmanError> {
+        let name = super::refresh::header_string(headers, reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|value| crate::filename::filename_from_content_disposition(&value))
+            .and_then(|name| crate::filename::sanitize_filename(&name));
+        let Some(name) = name.filter(|name| *name != self.download.filename) else { return Ok(()) };
+        if !crate::filename::is_guess(&self.download.filename, &self.download.url) {
+            return Ok(());
+        }
+        info!("The server names {} differently than its address", self.download.id);
+        self.db.update_download_filename(self.download.id, &name).await?;
+        self.download.filename = name;
+        Ok(())
     }
 
     /// Probe with HEAD, falling back to a one-byte GET for size and ranges.
     async fn probe_with_head(&mut self) -> Result<bool, DlmanError> {
         // Apply credentials if available.
         // Apply browser cookies if available (session-based auth).
-        let response = super::refresh::send_scoped(&self.client, reqwest::Method::HEAD,
-            &self.download.url, self.download.cookies.as_deref(), self.credentials.as_ref(),
-            self.download.source_page_url.as_deref(), None, None).await?;
+        let response = self.route.send(&self.client, reqwest::Method::HEAD,
+            self.request_context(), None, None).await?;
 
         // Check for authentication required
         let status = response.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            let domain = url::Url::parse(&self.download.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_string()))
-                .unwrap_or_else(|| "unknown".to_string());
-            
-            return Err(DlmanError::AuthenticationRequired {
-                domain,
-                url: self.download.url.clone(),
-                status: status.as_u16(),
-            });
+            return Err(super::refresh::login_required(&response, &self.download.url));
         }
         
-        if response.status().is_success() { super::refresh::validate_response_for_file(&response, super::refresh::expects_html(&self.download.filename))?; }
+        let answered = response.status().is_success();
+        if answered { super::refresh::validate_response_for_file(&response, super::refresh::expects_html(&self.download.filename))?; }
+        if answered { self.adopt_server_name(response.headers()).await?; }
         self.download.etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
         self.download.last_modified = response.headers().get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let mut supports_range = response
@@ -783,14 +925,15 @@ impl DownloadTask {
             .map(|s| s == "bytes")
             .unwrap_or(false);
         
-        // Update size if we don't have it
-        if self.download.size.is_none() && response.status().is_success() {
-            self.download.size = response
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse().ok());
-        }
+        // Only this file's own answer tells its size, not an earlier probe.
+        let head_size: Option<u64> = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .filter(|_| answered)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok());
+        // Servers that mishandle HEAD report zero, like an empty file does.
+        self.download.size = head_size.filter(|size| *size > 0);
         
         // Update final URL if redirected
         let final_url = response.url().to_string();
@@ -800,16 +943,20 @@ impl DownloadTask {
         
         // If HEAD didn't give us size, try a partial GET request
         // This is critical for GitHub releases and similar CDNs
-        if self.download.size.is_none() || !response.status().is_success() {
+        if self.download.size.is_none() {
             let probe_url = &self.download.url;
-            info!("HEAD didn't return Content-Length, trying partial GET on {}", probe_url);
+            info!("HEAD didn't return Content-Length, trying partial GET on {}", super::refresh::display_url(probe_url));
             
             // Apply cookies to the fallback probe too, with redirect scoping.
-            match super::refresh::send_scoped(&self.client, reqwest::Method::GET, probe_url,
-                self.download.cookies.as_deref(), self.credentials.as_ref(),
-                self.download.source_page_url.as_deref(), Some("bytes=0-0"), None).await {
+            match self.route.send(&self.client, reqwest::Method::GET,
+                self.request_context(), Some("bytes=0-0"), None).await {
+                // An empty file has no first byte to answer with.
+                Ok(range_response) if answered && !range_response.status().is_success() => {
+                    info!("Partial GET refused: {}", range_response.status());
+                }
                 Ok(range_response) => {
                     super::refresh::validate_response_for_file(&range_response, super::refresh::expects_html(&self.download.filename))?;
+                    self.adopt_server_name(range_response.headers()).await?;
                     self.download.final_url = Some(range_response.url().to_string());
                     self.download.etag = range_response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
                     self.download.last_modified = range_response.headers().get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -854,6 +1001,7 @@ impl DownloadTask {
             }
         }
         
+        self.download.size = self.download.size.or(head_size);
         self.download.supports_range = supports_range;
         Ok(supports_range)
     }
@@ -895,9 +1043,42 @@ impl DownloadTask {
         segments
     }
     
+    /// With nothing saved yet, choose the scratch directory again: the first
+    /// choice was made without knowing the file's size.
+    async fn choose_scratch(&mut self) -> Result<(), DlmanError> {
+        if self.download.segments.iter().any(|segment| segment.downloaded > 0 || segment.complete) {
+            return Ok(());
+        }
+        // An earlier attempt may have reserved a file for another size.
+        let leftover = super::scratch::in_place_path(&self.temp_dir, self.download.id);
+        if let Ok(meta) = tokio::fs::symlink_metadata(&leftover).await {
+            if meta.is_file() && self.download.size != Some(meta.len()) {
+                tokio::fs::remove_file(&leftover).await?;
+            }
+        }
+        let Some((policy, app_data_dir)) = &self.storage else { return Ok(()) };
+        if super::scratch::existing_layout(&self.temp_dir, self.download.id, &self.download.segments).await?.is_some() {
+            return Ok(());
+        }
+        let directory = resolve_segment_cache_dir(policy, &self.download.destination, app_data_dir, self.download.size);
+        if directory != self.temp_dir {
+            info!("Download {} moves its scratch directory to {:?}", self.download.id, directory);
+            self.scratch = Some(super::scratch::ScratchDir::open(directory.clone()).await?);
+            self.temp_dir = directory;
+            // Recorded before any file exists there, so none can be orphaned.
+            self.download.segment_cache_dir = Some(self.temp_dir.clone());
+            self.db.save_transfer(&self.download).await?;
+        }
+        Ok(())
+    }
+
     /// Pick the storage layout, then reconcile the files that already exist.
     async fn prepare_scratch(&mut self) -> Result<(), DlmanError> {
         use super::scratch::{create_in_place, existing_layout, in_place_path, Layout};
+        self.choose_scratch().await?;
+        // Another process, or a job that spells this path differently, may have
+        // removed the hidden folder while it was empty.
+        tokio::fs::create_dir_all(&self.temp_dir).await?;
         self.layout = match existing_layout(&self.temp_dir, self.download.id, &self.download.segments).await? {
             Some(layout) => layout,
             None if self.in_place
@@ -932,12 +1113,18 @@ impl DownloadTask {
         let mut total = 0u64;
         for segment in &mut self.download.segments {
             let path = super::scratch::part_path(&self.temp_dir, self.download.id, segment.index);
-            let length = match tokio::fs::metadata(&path).await {
+            let mut length = match tokio::fs::metadata(&path).await {
                 Ok(metadata) if metadata.is_file() => metadata.len(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
                     && segment.downloaded == 0 && !segment.complete => 0,
                 _ => return Err(super::refresh::invalid("Required partial segment files are missing or unreadable.")),
             };
+            // Only saved progress was synced. After a power failure the file can be
+            // longer than what was written to it, and that tail reads as zeros.
+            if length > segment.downloaded {
+                OpenOptions::new().write(true).open(&path).await?.set_len(segment.downloaded).await?;
+                length = segment.downloaded;
+            }
             if length < segment.downloaded || (!segment.is_unknown_size() && length > segment.size()) {
                 return Err(super::refresh::invalid("Partial segment length is inconsistent; file was preserved."));
             }
@@ -1005,7 +1192,8 @@ impl DownloadTask {
         }
         self.check_assembly_control()?;
         tokio::fs::create_dir_all(&self.download.destination).await?;
-        let path = self.download.destination.join(format!(".{}.assembling", self.download.id));
+        let path = super::scratch::any_length(
+            self.download.destination.join(format!(".{}.assembling", self.download.id)));
         // Interrupted staging might itself be a link to a completed part. Never
         // truncate it in place: unlink only this job's reserved staging entry.
         match tokio::fs::remove_file(&path).await {
@@ -1057,7 +1245,7 @@ impl DownloadTask {
                     None => format!("{stem} ({n})"),
                 }
             };
-            let dest = self.download.destination.join(&name);
+            let dest = super::scratch::any_length(self.download.destination.join(&name));
             match tokio::fs::symlink_metadata(&dest).await {
                 Ok(_) => continue, // includes directories and dangling symlinks
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -1074,6 +1262,13 @@ impl DownloadTask {
                 Ok(()) => {
                     #[cfg(unix)]
                     tokio::fs::File::open(&self.download.destination).await?.sync_all().await?;
+                    // Flushing the file also writes the log that holds its new name.
+                    // The parts go next, and may be on a drive that is written sooner.
+                    // A scanner may hold the new file, which is no reason to fail.
+                    #[cfg(windows)]
+                    if let Ok(file) = OpenOptions::new().write(true).open(self.download.destination.join(&self.download.filename)).await {
+                        let _ = file.sync_all().await;
+                    }
                     return Ok(());
                 }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1097,10 +1292,7 @@ impl DownloadTask {
                 _ => {}
             }
         }
-        // Best-effort: remove the scratch dir now that this download's parts are
-        // merged. remove_dir only succeeds if empty, so concurrent downloads
-        // sharing the destination's cache are left untouched.
-        let _ = tokio::fs::remove_dir(&self.temp_dir).await;
+        // The hidden folder itself goes with its last user; see `ScratchDir`.
     }
 
     fn check_assembly_control(&self) -> Result<(), DlmanError> {

@@ -33,6 +33,207 @@ pub(crate) fn in_place_path(dir: &Path, id: Uuid) -> PathBuf {
     dir.join(format!("{id}.part"))
 }
 
+/// How many running jobs keep files in each scratch directory.
+static USERS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A job's claim on a scratch directory it shares with other jobs. Directories
+/// are created and removed under one lock, so a job that finishes cannot remove
+/// the directory under one that is about to write to it.
+pub(crate) struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub async fn open(path: PathBuf) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || {
+            let mut users = USERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::fs::create_dir_all(&path)?;
+            *users.entry(path.clone()).or_default() += 1;
+            Ok(Self(path))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let mut users = USERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = users.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                users.remove(&self.0);
+                remove_hidden_dir(&self.0);
+            }
+        }
+    }
+}
+
+/// Remove an empty `.dlman-cache` that no running job uses.
+pub(crate) fn remove_if_unused(path: &Path) {
+    let users = USERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !users.contains_key(path) {
+        remove_hidden_dir(path);
+    }
+}
+
+/// Only the folder DLMan adds to a destination is removed, never the shared
+/// application folder or one the user picked. Fails if it is not empty.
+fn remove_hidden_dir(path: &Path) {
+    if path.file_name().is_some_and(|name| name == HIDDEN_DIR) {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+pub(crate) const HIDDEN_DIR: &str = ".dlman-cache";
+
+/// `path` in a form that every Windows function accepts. The standard library
+/// lifts the limit of 260 characters by itself; other callers need this.
+pub(crate) fn any_length(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) || path.as_os_str().len() < 248 {
+        return path;
+    }
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path,
+    }
+}
+
+/// Whether `destination` is on another volume than `system`, on a local drive
+/// without seek times. Such a drive is as good a place for partial data as the
+/// system disk, and keeping it there saves copying the finished file across.
+/// Anything that cannot be determined counts as no.
+pub(crate) fn on_separate_fast_drive(destination: &Path, system: &Path) -> bool {
+    volume::on_separate_fast_drive(destination, system).unwrap_or(false)
+}
+
+#[cfg(windows)]
+mod volume {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const DRIVE_FIXED: u32 = 3;
+
+    pub fn on_separate_fast_drive(destination: &Path, system: &Path) -> Option<bool> {
+        let (destination, system) = (mount_point(destination)?, mount_point(system)?);
+        // SAFETY: both strings are NUL-terminated.
+        let fixed = unsafe { GetDriveTypeW(destination.as_ptr()) } == DRIVE_FIXED;
+        let (destination, system) = (volume_name(&destination)?, volume_name(&system)?);
+        Some(fixed && destination != system && !seeks(&destination)?)
+    }
+
+    fn mount_point(path: &Path) -> Option<Vec<u16>> {
+        let path: Vec<u16> = std::path::absolute(path).ok()?.as_os_str().encode_wide().chain([0]).collect();
+        let mut root = vec![0u16; path.len().max(261)];
+        // SAFETY: the input is NUL-terminated and the output length is its own.
+        (unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } != 0)
+            .then_some(root)
+    }
+
+    /// `\\?\Volume{GUID}\`, the same for every path mounted from one volume.
+    fn volume_name(mount_point: &[u16]) -> Option<String> {
+        let mut name = [0u16; 64];
+        // SAFETY: as above; 50 characters are enough for a volume name.
+        let found = unsafe {
+            GetVolumeNameForVolumeMountPointW(mount_point.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+        };
+        let length = name.iter().position(|unit| *unit == 0)?;
+        (found != 0).then(|| String::from_utf16_lossy(&name[..length]))
+    }
+
+    fn seeks(volume: &str) -> Option<bool> {
+        // Querying properties needs no access rights to the device's data.
+        let device = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .open(volume.trim_end_matches('\\'))
+            .ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR { Version: 0, Size: 0, IncursSeekPenalty: 1 };
+        let mut returned = 0u32;
+        // SAFETY: the buffers are live for the call and their sizes are exact.
+        let answered = unsafe {
+            DeviceIoControl(
+                device.as_raw_handle() as _,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                (&mut answer as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast(),
+                std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        (answered && returned as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>())
+            .then_some(answer.IncursSeekPenalty != 0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod volume {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    pub fn on_separate_fast_drive(destination: &Path, system: &Path) -> Option<bool> {
+        let device = device(destination)?;
+        if device == self::device(system)? {
+            return Some(false);
+        }
+        // Network and virtual filesystems have no block device here.
+        let block = format!("/sys/dev/block/{}:{}", libc::major(device), libc::minor(device));
+        // A partition's queue is described by its parent device.
+        let rotational = ["queue/rotational", "../queue/rotational"].iter()
+            .find_map(|entry| std::fs::read_to_string(Path::new(&block).join(entry)).ok())?;
+        Some(rotational.trim() == "0")
+    }
+
+    /// The device of the closest existing folder; the destination may be new.
+    fn device(path: &Path) -> Option<u64> {
+        path.ancestors().find_map(|path| std::fs::metadata(path).ok()).map(|meta| meta.dev())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod volume {
+    pub fn on_separate_fast_drive(_: &std::path::Path, _: &std::path::Path) -> Option<bool> {
+        None
+    }
+}
+
+/// Lets the ranges writing to one file share its syncs: a sync makes every
+/// earlier write to the file durable, whichever range wrote it.
+#[derive(Default)]
+pub(crate) struct SyncGroup {
+    requested: std::sync::atomic::AtomicU64,
+    synced: tokio::sync::Mutex<u64>,
+}
+
+impl SyncGroup {
+    /// Return once everything already written to `file` is durable.
+    pub async fn sync(&self, file: &tokio::fs::File) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let request = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut synced = self.synced.lock().await;
+        if *synced < request {
+            // Requests made up to now finished their writes before this sync.
+            let covered = self.requested.load(Ordering::Acquire);
+            file.sync_all().await?;
+            *synced = covered;
+        }
+        Ok(())
+    }
+}
+
 async fn exists(path: &Path) -> io::Result<bool> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => Ok(true),
@@ -176,6 +377,35 @@ mod tests {
         } else {
             assert!(!path.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn a_shared_directory_outlives_its_first_user() {
+        let root = tempfile::tempdir().unwrap();
+        let hidden = root.path().join(HIDDEN_DIR);
+        let first = ScratchDir::open(hidden.clone()).await.unwrap();
+        let second = ScratchDir::open(hidden.clone()).await.unwrap();
+        drop(first);
+        remove_if_unused(&hidden);
+        assert!(hidden.exists(), "still in use");
+        std::fs::write(hidden.join("other"), b"x").unwrap();
+        drop(second);
+        assert!(hidden.exists(), "not empty");
+        std::fs::remove_file(hidden.join("other")).unwrap();
+        remove_if_unused(&hidden);
+        assert!(!hidden.exists());
+
+        // A folder with another name belongs to the user or the application.
+        let own = root.path().join("temp");
+        drop(ScratchDir::open(own.clone()).await.unwrap());
+        remove_if_unused(&own);
+        assert!(own.exists());
+    }
+
+    #[test]
+    fn one_volume_is_never_a_separate_drive() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!on_separate_fast_drive(&root.path().join("new/folder"), root.path()));
     }
 
     #[tokio::test]

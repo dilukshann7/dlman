@@ -19,6 +19,8 @@ pub struct RateLimiter {
     inner: Arc<Inner>,
     /// Shared budgets billed after this one; replaceable while workers run.
     parents: Arc<std::sync::RwLock<Arc<[RateLimiter]>>>,
+    /// Wakes workers that wait for a budget that no longer applies.
+    reparented: Arc<Notify>,
 }
 
 struct Inner {
@@ -66,6 +68,7 @@ impl RateLimiter {
                 changed: Notify::new(),
             }),
             parents: Arc::new(std::sync::RwLock::new(Arc::new([]))),
+            reparented: Arc::new(Notify::new()),
         }
     }
 
@@ -75,15 +78,30 @@ impl RateLimiter {
         self
     }
 
-    /// Replace the shared budgets; workers use them from their next chunk.
+    /// Replace the shared budgets, also for workers that wait for one.
     pub fn set_parents(&self, parents: Vec<RateLimiter>) {
-        *self.parents.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = parents.into();
+        let previous = {
+            let mut current = self.parents.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *current, parents.clone().into())
+        };
+        let same = previous.len() == parents.len()
+            && previous.iter().zip(&parents).all(|(a, b)| Arc::ptr_eq(&a.inner, &b.inner));
+        if !same {
+            self.reparented.notify_waiters();
+        }
     }
 
     /// The configured rate in bytes per second; `None` is unlimited.
     pub async fn limit(&self) -> Option<u64> {
         let rate = self.inner.state.lock().await.rate;
         (rate != 0).then_some(rate)
+    }
+
+    /// Whether neither this limiter nor a shared budget restricts the rate.
+    pub(super) fn is_unlimited(&self) -> bool {
+        self.inner.unlimited.load(Ordering::Acquire)
+            && self.parents.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter().all(RateLimiter::is_unlimited)
     }
 
     pub fn unlimited() -> Self {
@@ -113,9 +131,24 @@ impl RateLimiter {
     /// Account for the entire chunk, even if it is larger than a full bucket.
     pub async fn acquire(&self, bytes: u64) {
         self.acquire_own(bytes).await;
-        let parents = self.parents.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-        for parent in parents.iter() {
-            Box::pin(parent.acquire(bytes)).await;
+        loop {
+            let reparented = self.reparented.notified();
+            tokio::pin!(reparented);
+            // Register before reading, so that a change is not missed.
+            reparented.as_mut().enable();
+            let parents = self.parents.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            if parents.is_empty() {
+                return;
+            }
+            let billed = async {
+                for parent in parents.iter() {
+                    Box::pin(parent.acquire(bytes)).await;
+                }
+            };
+            tokio::select! {
+                _ = billed => return,
+                _ = &mut reparented => {}
+            }
         }
     }
 
@@ -183,6 +216,18 @@ impl Default for RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_budget_frees_workers_that_wait_for_the_old_one() {
+        let slow = RateLimiter::new(1000);
+        let limiter = RateLimiter::unlimited().with_parents(vec![slow]);
+        let start = Instant::now();
+        let worker = tokio::spawn({ let limiter = limiter.clone(); async move { limiter.acquire(1_000_000).await } });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        limiter.set_parents(Vec::new());
+        worker.await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[tokio::test]
     async fn test_rate_limiter_basic() {

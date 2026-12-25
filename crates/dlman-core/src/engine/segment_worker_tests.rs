@@ -54,6 +54,7 @@ async fn split_advances_rollback_boundary_and_preserves_its_durable_prefix() {
             &mut file,
             SplitCommand {
                 child_index: 4,
+                min_piece: MIN_SPLIT_SIZE,
                 reply,
             },
             &mut rollback,
@@ -94,6 +95,7 @@ async fn completion_racing_a_split_does_not_create_a_child() {
             &mut file,
             SplitCommand {
                 child_index: 4,
+                min_piece: MIN_SPLIT_SIZE,
                 reply,
             },
             &mut rollback,
@@ -274,6 +276,7 @@ async fn split_acknowledges_only_after_pending_bytes_are_durable() {
             &mut file,
             SplitCommand {
                 child_index: 4,
+                min_piece: MIN_SPLIT_SIZE,
                 reply,
             },
             &mut rollback,
@@ -414,6 +417,7 @@ async fn failed_split_flush_stops_the_worker_without_acknowledging_ownership() {
             &mut file,
             SplitCommand {
                 child_index: 4,
+                min_piece: MIN_SPLIT_SIZE,
                 reply,
             },
             &mut rollback,
@@ -445,6 +449,7 @@ async fn live_pause_and_cancel_flush_buffered_bytes_and_resume_exactly() {
         drop(file);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         worker.url = format!("http://{}/file", listener.local_addr().unwrap());
+        worker.route = Arc::new(Route::new(&worker.url));
         worker.client = Client::builder().no_proxy().build().unwrap();
         worker.etag = Some("\"stable\"".into());
         let size = worker.segment.size() as usize;
@@ -490,7 +495,8 @@ async fn live_pause_and_cancel_flush_buffered_bytes_and_resume_exactly() {
         let (snapshot, mut snapshots) = watch::channel(WorkerSnapshot {
             segment: worker.segment.clone(),
             ready: false,
-        });
+            answered: false,
+            reach: 0, limited: false, refused: false, at_end: false, answered_in: None });
         let work = tokio::spawn(
             worker
                 .with_control(receiver, snapshot, CancellationToken::new())
@@ -566,6 +572,7 @@ async fn empty_unknown_size_response_completes_without_pending_bytes() {
     worker.downloaded_bytes.store(0, Ordering::Release);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     worker.url = format!("http://{}/file", listener.local_addr().unwrap());
+    worker.route = Arc::new(Route::new(&worker.url));
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -611,6 +618,7 @@ async fn sync_failure_cannot_acknowledge_a_split_or_publish_completion() {
                     &mut file,
                     SplitCommand {
                         child_index: 4,
+                        min_piece: MIN_SPLIT_SIZE,
                         reply,
                     },
                     &mut rollback,
@@ -631,4 +639,19 @@ async fn sync_failure_cannot_acknowledge_a_split_or_publish_completion() {
         assert_eq!(saved.segments[0].downloaded, 65536);
         assert!(!saved.segments[0].complete);
     }
+}
+
+/// Whatever ends a rollback early, saved progress never exceeds the part file.
+#[tokio::test]
+async fn dur6_an_interrupted_rollback_never_leaves_more_progress_than_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut worker, mut file) = worker(root.path()).await;
+    let database = sqlx::sqlite::SqliteConnectOptions::new().filename(root.path().join("downloads.db"));
+    let database = sqlx::SqlitePool::connect_with(database).await.unwrap();
+    sqlx::query("CREATE TRIGGER no_space BEFORE UPDATE ON segments BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        .execute(&database).await.unwrap();
+    assert!(worker.rollback_attempt(&mut file, 0).await.is_err());
+    let saved = worker.db.load_download(worker.download_id).await.unwrap().unwrap();
+    let length = tokio::fs::metadata(&worker.temp_file_path).await.unwrap().len();
+    assert!(length >= saved.segments[0].downloaded, "{} bytes saved, {length} present", saved.segments[0].downloaded);
 }

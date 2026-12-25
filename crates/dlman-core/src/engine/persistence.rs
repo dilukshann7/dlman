@@ -12,7 +12,7 @@ use uuid::Uuid;
 // Explicit column lists. `SELECT *` lets a cached prepared statement disagree
 // with the live schema after a migration adds a column (SQLx 0.7 then panics
 // with "the len is N but the index is N"), which can take the whole app down.
-const DOWNLOAD_COLUMNS: &str = "id, url, final_url, filename, destination, size, downloaded,     status, queue_id, category_id, color, error, speed_limit, created_at, completed_at,     retry_count, etag, last_modified, supports_range, cookies, youtube, source_page_url,     segment_cache_dir, web_media";
+const DOWNLOAD_COLUMNS: &str = "id, url, final_url, filename, destination, size, downloaded,     status, queue_id, category_id, color, error, speed_limit, created_at, completed_at,     retry_count, etag, last_modified, supports_range, cookies, youtube, source_page_url,     segment_cache_dir, web_media, user_agent";
 const SEGMENT_COLUMNS: &str =
     "download_id, segment_index, start_byte, end_byte, downloaded_bytes, complete";
 const SETTINGS_COLUMNS: &str = "default_download_path, max_concurrent_downloads,     default_segments, global_speed_limit, theme, dev_mode, minimize_to_tray, start_on_boot,     browser_integration_port, remember_last_path, max_retries, retry_delay_seconds,     proxy_settings, language, font, temp_storage, preferences";
@@ -206,7 +206,7 @@ impl DownloadDatabase {
             sqlx::query("ALTER TABLE downloads ADD COLUMN youtube TEXT").execute(pool).await?;
         }
 
-        for column in ["source_page_url", "segment_cache_dir", "web_media"] {
+        for column in ["source_page_url", "segment_cache_dir", "web_media", "user_agent"] {
             if !columns.iter().any(|row| row.get::<String, _>("name") == column) {
                 sqlx::query(&format!("ALTER TABLE downloads ADD COLUMN {column} TEXT"))
                     .execute(pool).await?;
@@ -237,8 +237,8 @@ impl DownloadDatabase {
                 id, url, final_url, filename, destination, size, downloaded,
                 status, queue_id, category_id, color, error, speed_limit,
                 created_at, completed_at, retry_count, etag, last_modified, supports_range,
-                cookies, youtube, source_page_url, segment_cache_dir, web_media
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cookies, youtube, source_page_url, segment_cache_dir, web_media, user_agent
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 url = excluded.url,
                 final_url = excluded.final_url,
@@ -261,7 +261,8 @@ impl DownloadDatabase {
                 youtube = excluded.youtube,
                 source_page_url = excluded.source_page_url,
                 segment_cache_dir = excluded.segment_cache_dir,
-                web_media = excluded.web_media
+                web_media = excluded.web_media,
+                user_agent = excluded.user_agent
             "#,
         )
         .bind(download.id.to_string())
@@ -288,6 +289,7 @@ impl DownloadDatabase {
         .bind(download.source_page_url.as_ref())
         .bind(download.segment_cache_dir.as_ref().map(|p| p.to_string_lossy().to_string()))
         .bind(download.web_media.as_ref().map(|value| value.to_string()))
+        .bind(download.user_agent.as_ref())
         .execute(&mut *tx)
         .await?;
         
@@ -366,6 +368,23 @@ impl DownloadDatabase {
         Ok(())
     }
 
+    /// Cancel a download. Returns false, changing nothing, if it is completed.
+    pub(crate) async fn cancel_unfinished_download(&self, download_id: Uuid) -> Result<bool, DlmanError> {
+        let cancelled = sqlx::query(
+            "UPDATE downloads SET status = 'cancelled', error = NULL \
+             WHERE id = ? AND status NOT IN ('completed', 'deleted')",
+        ).bind(download_id.to_string()).execute(&self.pool).await?;
+        Ok(cancelled.rows_affected() == 1)
+    }
+
+    /// Record where a download keeps its partial bytes.
+    pub(crate) async fn update_segment_cache_dir(&self, id: Uuid, directory: &Path) -> Result<(), DlmanError> {
+        let changed = sqlx::query("UPDATE downloads SET segment_cache_dir = ? WHERE id = ?")
+            .bind(directory.to_string_lossy().to_string()).bind(id.to_string()).execute(&self.pool).await?;
+        if changed.rows_affected() != 1 { return Err(DlmanError::NotFound(id)); }
+        Ok(())
+    }
+
     /// Record the name a completed file was actually published under.
     pub(crate) async fn update_download_filename(&self, id: Uuid, filename: &str) -> Result<(), DlmanError> {
         let changed = sqlx::query("UPDATE downloads SET filename = ? WHERE id = ?")
@@ -388,9 +407,9 @@ impl DownloadDatabase {
     /// Load a download by ID
     pub async fn rebind_download(&self, download: &Download) -> Result<(), DlmanError> {
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query("UPDATE downloads SET url = ?, final_url = ?, source_page_url = ?, cookies = ?, etag = ?, last_modified = ?, supports_range = ?, size = ?, downloaded = ?, segment_cache_dir = ?, status = 'paused', error = NULL, retry_count = 0 WHERE id = ? AND status IN ('paused', 'failed')")
+        let result = sqlx::query("UPDATE downloads SET url = ?, final_url = ?, source_page_url = ?, cookies = ?, user_agent = ?, etag = ?, last_modified = ?, supports_range = ?, size = ?, downloaded = ?, segment_cache_dir = ?, status = 'paused', error = NULL, retry_count = 0 WHERE id = ? AND status IN ('paused', 'failed')")
             .bind(&download.url).bind(&download.final_url).bind(&download.source_page_url)
-            .bind(&download.cookies).bind(&download.etag).bind(&download.last_modified)
+            .bind(&download.cookies).bind(&download.user_agent).bind(&download.etag).bind(&download.last_modified)
             .bind(if download.supports_range { 1i64 } else { 0i64 })
             .bind(download.size.map(|n| n as i64)).bind(download.downloaded as i64)
             .bind(download.segment_cache_dir.as_ref().map(|p| p.to_string_lossy().to_string()))
@@ -531,6 +550,36 @@ impl DownloadDatabase {
 
     /// Persist a whole-file segment's newly discovered size before streaming.
     /// This changes only transfer-owned fields and cannot replace a split map.
+    /// Give an unfinished range to the one before it, atomically.
+    pub(crate) async fn absorb_segment(
+        &self,
+        download_id: Uuid,
+        original: &Segment,
+        extended: &Segment,
+        neighbour: &Segment,
+    ) -> Result<(), DlmanError> {
+        let mut tx = self.pool.begin().await?;
+        let removed = sqlx::query(
+            "DELETE FROM segments WHERE download_id = ? AND segment_index = ? AND start_byte = ? \
+             AND end_byte = ? AND complete = 0",
+        )
+        .bind(download_id.to_string()).bind(neighbour.index as i64)
+        .bind(neighbour.start as i64).bind(neighbour.end as i64)
+        .execute(&mut *tx).await?;
+        let changed = sqlx::query(
+            "UPDATE segments SET end_byte = ? WHERE download_id = ? AND segment_index = ? \
+             AND start_byte = ? AND end_byte = ? AND complete = 0",
+        )
+        .bind(extended.end as i64).bind(download_id.to_string()).bind(original.index as i64)
+        .bind(original.start as i64).bind(original.end as i64)
+        .execute(&mut *tx).await?;
+        if removed.rows_affected() != 1 || changed.rows_affected() != 1 {
+            return Err(DlmanError::InvalidOperation("Segment changed while extending.".into()));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_discovered_size(
         &self,
         download_id: Uuid,
@@ -633,18 +682,33 @@ impl DownloadDatabase {
         sqlx::query(
             r#"
             UPDATE downloads
-            SET status = ?, error = ?, completed_at = CASE WHEN ? = 'completed' THEN datetime('now') ELSE completed_at END
+            SET status = ?, error = ?,
+                completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, ?) ELSE completed_at END
             WHERE id = ?
             "#,
         )
         .bind(format!("{:?}", status).to_lowercase())
         .bind(error)
         .bind(format!("{:?}", status).to_lowercase())
+        .bind(chrono::Utc::now().to_rfc3339())
         .bind(download_id.to_string())
         .execute(&self.pool)
         .await?;
         
         Ok(())
+    }
+
+    /// Pause a download that has no running task. Returns false, changing
+    /// nothing, if it has already reached another state.
+    pub(crate) async fn pause_idle_download(&self, download_id: Uuid) -> Result<bool, DlmanError> {
+        let paused = sqlx::query(
+            "UPDATE downloads SET status = 'paused', error = NULL \
+             WHERE id = ? AND status IN ('pending', 'queued', 'downloading')",
+        )
+        .bind(download_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(paused.rows_affected() == 1)
     }
     
     /// Filenames recorded for `destination`, except the excluded download.
@@ -942,10 +1006,12 @@ impl DownloadDatabase {
     /// Find credentials matching a URL
     pub async fn find_credentials_for_url(&self, url: &str) -> Result<Vec<SiteCredential>, DlmanError> {
         let all = self.load_all_credentials().await?;
-        let matching: Vec<SiteCredential> = all
+        let mut matching: Vec<SiteCredential> = all
             .into_iter()
             .filter(|c| c.matches_url(url))
             .collect();
+        // Callers use the first match.
+        matching.sort_by_key(super::refresh::credential_rank);
         Ok(matching)
     }
     
@@ -1014,13 +1080,23 @@ fn row_to_download(row: sqlx::sqlite::SqliteRow, segments: Vec<Segment>) -> Resu
             .map_err(|e| DlmanError::Unknown(e.to_string()))?
             .with_timezone(&Utc),
         completed_at: row.get::<Option<String>, _>("completed_at")
-            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.with_timezone(&Utc)),
+            .and_then(|s| parse_time(&s)),
         retry_count: row.get::<i64, _>("retry_count") as u32,
         cookies: row.get("cookies"),
+        user_agent: row.get("user_agent"),
         youtube: row.get::<Option<String>, _>("youtube").map(|raw| serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw))),
         web_media: row.get::<Option<String>, _>("web_media").map(|raw| serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw))),
     })
+}
+
+/// Parse a stored time, including the format older versions let SQLite write.
+fn parse_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").map(|time| time.and_utc())
+        })
+        .ok()
 }
 
 /// Convert a database row to a SiteCredential struct
