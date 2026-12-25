@@ -32,8 +32,8 @@ a tool version requires updating its binaries, hashes and matching notices.
   https://git.martin-riedl.de/ffmpeg/build-script . Each versioned directory
   also publishes `versions.txt`, `codecs.txt`, and SHA-256 checksum files.
 - Windows and Linux FFmpeg/ffprobe use the pinned GPL static yt-dlp FFmpeg
-  build N-129341-gfdc95bc577. Corresponding FFmpeg source:
-  https://github.com/FFmpeg/FFmpeg/tree/fdc95bc577 .
+  build N-129398-gbfce5ca571. Corresponding FFmpeg source:
+  https://github.com/FFmpeg/FFmpeg/tree/bfce5ca571 .
 - macOS/Linux yt-dlp standalone release 2026.08.19 includes its EJS components;
   Deno 2.9.7 uses its matching architecture release. The license texts and
   third-party notices above apply to their corresponding tool versions.

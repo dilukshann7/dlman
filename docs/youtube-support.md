@@ -117,6 +117,10 @@ written after the pinned archives verified.
 Tool updates are a reviewed source change: update the versioned URLs, archive
 sizes and hashes, refresh license notices, and package only when asked.
 
+Pin FFmpeg for Windows and Linux to the last build of a month. Its publisher
+removes daily builds after about two weeks, which breaks both the release build
+and the installation in released versions; month-end builds stay for about two years.
+
 ## Verification boundary
 
 Offline JavaScript and package fixtures can be run without building the app:
