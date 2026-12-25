@@ -19,9 +19,10 @@ import {
   Database,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { save, open } from "@tauri-apps/plugin-dialog";
-import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs";
-import { toast } from "sonner";
+import { useShallow } from "zustand/react/shallow";
+import { exportDownloads, importDownloads } from "@/lib/data-transfer";
+import { deleteDownloads, pauseQueue, startQueue } from "@/lib/download-actions";
+import { toast } from "@/lib/toast";
 import { useTranslation } from "react-i18next";
 import {
   DropdownMenu,
@@ -31,21 +32,22 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useUIStore } from "@/stores/ui";
-import { useDownloadStore, useFilteredDownloads } from "@/stores/downloads";
-import { useQueuesArray } from "@/stores/queues";
+import { useCategoryStore } from "@/stores/categories";
+import { useDownloadStore, matchesView } from "@/stores/downloads";
+import { useQueueStore, useQueuesArray } from "@/stores/queues";
 import { useSettingsStore } from "@/stores/settings";
 import { parseUrls, cn } from "@/lib/utils";
 import { setPendingClipboardUrls } from "@/lib/events";
 import { UpdateBadge } from "@/components/UpdateNotification";
 import type { Download } from "@/types";
 
-/** One entry of an exported download list (fields are untrusted). */
-interface ImportedDownload {
-  url?: unknown;
-  destination?: string;
-  status?: string;
-  queue_id?: string;
-}
+/** The queues that have a download in one of these states, hidden rows included. */
+const queuesWith = (downloads: Map<string, Download>, statuses: Download["status"][]) =>
+  new Set(
+    Array.from(downloads.values())
+      .filter((d) => statuses.includes(d.status))
+      .map((d) => d.queue_id)
+  );
 
 const isTauri = () =>
   typeof window !== "undefined" &&
@@ -101,32 +103,33 @@ export function MenuBar() {
     setShowAboutDialog,
     setShowBulkDeleteDialog,
     openConfirmDialog,
-  } = useUIStore();
+  } = useUIStore.getState();
 
-  const { selectedIds, removeDownload } = useDownloadStore();
-  const downloads = useFilteredDownloads();
   const queues = useQueuesArray();
   const devMode = useSettingsStore((s) => s.settings.dev_mode);
 
-  const canStartAny = downloads.some(
-    (d) => d.status === "paused" || d.status === "queued" || d.status === "pending"
+  const startable = useDownloadStore(
+    useShallow((s) => queuesWith(s.downloads, ["paused", "queued", "pending"]))
   );
-  const canPauseAny = downloads.some((d) => d.status === "downloading");
+  const pausable = useDownloadStore(useShallow((s) => queuesWith(s.downloads, ["downloading"])));
+  const startableQueues = queues.filter((q) => startable.has(q.id));
+  const pausableQueues = queues.filter((q) => pausable.has(q.id));
 
-  const startableQueues = queues.filter((q) =>
-    downloads.some(
-      (d) =>
-        d.queue_id === q.id &&
-        (d.status === "paused" || d.status === "queued" || d.status === "pending")
-    )
+  // Clearing removes only what the user sees
+  const selectedQueueId = useQueueStore((s) => s.selectedQueueId);
+  const selectedCategoryId = useCategoryStore((s) => s.selectedCategoryId);
+  const { hasCompletedDownloads, hasFailedDownloads } = useDownloadStore(
+    useShallow((s) => {
+      const visible = Array.from(s.downloads.values()).filter(
+        matchesView(s, selectedQueueId, selectedCategoryId)
+      );
+      return {
+        hasCompletedDownloads: visible.some((d) => d.status === "completed"),
+        hasFailedDownloads: visible.some((d) => d.status === "failed"),
+      };
+    })
   );
-  const pausableQueues = queues.filter((q) =>
-    downloads.some((d) => d.queue_id === q.id && d.status === "downloading")
-  );
-
-  const hasCompletedDownloads = downloads.some((d) => d.status === "completed");
-  const hasFailedDownloads = downloads.some((d) => d.status === "failed");
-  const hasSelection = selectedIds.size > 0;
+  const hasSelection = useDownloadStore((s) => s.selectedIds.size > 0);
 
   const handleAddFromClipboard = async () => {
     try {
@@ -149,119 +152,9 @@ export function MenuBar() {
     }
   };
 
-  const handleExportData = async () => {
-    if (!isTauri()) {
-      toast.error(t('toasts.exportDesktopOnly'));
-      return;
-    }
-
-    try {
-      const filePath = await save({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        defaultPath: "dlman-export.json",
-      });
-
-      if (!filePath) return;
-
-      const exportData = {
-        version: "1.0",
-        exportedAt: new Date().toISOString(),
-        downloads: downloads.map((d: Download) => ({
-          url: d.url,
-          filename: d.filename,
-          destination: d.destination,
-          status: d.status,
-          size: d.size,
-          queue_id: d.queue_id,
-        })),
-        queues,
-      };
-
-      await writeTextFile(filePath, JSON.stringify(exportData, null, 2));
-      toast.success(t('toasts.dataExported'));
-    } catch (error) {
-      console.error("Failed to export data:", error);
-      toast.error(t('toasts.exportFailed'));
-    }
-  };
-
-  const handleImportData = async () => {
-    if (!isTauri()) {
-      toast.error(t('toasts.importDesktopOnly'));
-      return;
-    }
-
-    try {
-      const filePath = await open({
-        filters: [{ name: "JSON", extensions: ["json"] }],
-        multiple: false,
-      });
-
-      if (!filePath) return;
-
-      const content = await readTextFile(filePath as string);
-      const importData = JSON.parse(content);
-
-      if (!importData.version || !importData.downloads) {
-        toast.error(t('toasts.invalidExportFormat'));
-        return;
-      }
-
-      // Finished entries are history, not work. The rest arrive queued in
-      // their original queue when it exists here, or the default queue.
-      const knownQueues = new Set(queues.map((q) => q.id));
-      const defaultQueue = '00000000-0000-0000-0000-000000000000';
-      let added = 0;
-      let skipped = 0;
-      for (const dl of importData.downloads as ImportedDownload[]) {
-        if (dl.status === 'completed' || dl.status === 'deleted' || typeof dl.url !== 'string') {
-          skipped += 1;
-          continue;
-        }
-        try {
-          await invoke("add_download", {
-            url: dl.url,
-            destination: dl.destination,
-            queue_id: dl.queue_id && knownQueues.has(dl.queue_id) ? dl.queue_id : defaultQueue,
-            start_later: true,
-          });
-          added += 1;
-        } catch (err) {
-          console.error("Failed to import download:", err);
-          skipped += 1;
-        }
-      }
-
-      toast.success(t('toasts.importedSummary', { n: added, skipped }));
-    } catch (error) {
-      console.error("Failed to import data:", error);
-      toast.error(t('toasts.importFailed'));
-    }
-  };
-
   const handleDeleteSelected = () => {
-    if (selectedIds.size === 0) return;
+    if (!hasSelection) return;
     setShowBulkDeleteDialog(true);
-  };
-
-  const startQueue = async (id: string, name: string) => {
-    try {
-      await invoke("start_queue", { id });
-      toast.success(t('toasts.queueStarted', { name }));
-    } catch (error) {
-      console.error("Failed to start queue:", error);
-      toast.error(t('toasts.queueStartFailed'));
-    }
-  };
-
-  const pauseQueue = async (id: string, name: string) => {
-    try {
-      await invoke("stop_queue", { id });
-      toast.success(t('toasts.queueStopped', { name }));
-    } catch (error) {
-      console.error("Failed to pause queue:", error);
-      toast.error(t('toasts.queueStopFailed'));
-    }
   };
 
   const handleStartAll = async () => {
@@ -269,7 +162,6 @@ export function MenuBar() {
     if (targets.length === 0) return;
 
     for (const q of targets) {
-      // eslint-disable-next-line no-await-in-loop
       await startQueue(q.id, q.name);
     }
   };
@@ -279,61 +171,57 @@ export function MenuBar() {
     if (targets.length === 0) return;
 
     for (const q of targets) {
-      // eslint-disable-next-line no-await-in-loop
       await pauseQueue(q.id, q.name);
     }
   };
 
-  const handleClearCompleted = async () => {
-    const completedDownloads = downloads.filter((d) => d.status === "completed");
-    if (completedDownloads.length === 0) return;
+  const visibleIds = (status: Download["status"]) => {
+    const state = useDownloadStore.getState();
+    return Array.from(state.downloads.values())
+      .filter(matchesView(state, selectedQueueId, selectedCategoryId))
+      .filter((d) => d.status === status)
+      .map((d) => d.id);
+  };
+
+  /** Remove the confirmed rows, except those that changed (e.g. restarted) in the meantime. */
+  const clearDownloads = async (ids: string[], status: Download["status"]) => {
+    const { downloads } = useDownloadStore.getState();
+    const { removed } = await deleteDownloads(
+      ids.filter((id) => downloads.get(id)?.status === status)
+    );
+    return removed;
+  };
+
+  const handleClearCompleted = () => {
+    const ids = visibleIds("completed");
+    if (ids.length === 0) return;
 
     openConfirmDialog({
       title: t('menu.confirmClearCompleted.title'),
-      description: t('menu.confirmClearCompleted.description', { n: completedDownloads.length }),
+      description: t('menu.confirmClearCompleted.description', { n: ids.length }),
       confirmLabel: t('common.clear'),
       cancelLabel: t('common.cancel'),
       variant: "primary",
       onConfirm: async () => {
-        for (const d of completedDownloads) {
-          removeDownload(d.id);
-          if (isTauri()) {
-            try {
-              // eslint-disable-next-line no-await-in-loop
-              await invoke("delete_download", { id: d.id, delete_file: false });
-            } catch (err) {
-              console.error(`Failed to delete download ${d.id}:`, err);
-            }
-          }
-        }
-        toast.success(t('toasts.clearedCompleted', { n: completedDownloads.length }));
+        const removed = await clearDownloads(ids, "completed");
+        if (removed > 0) toast.success(t('toasts.clearedCompleted', { n: removed }));
       },
     });
   };
 
-  const handleClearFailed = async () => {
-    const failedDownloads = downloads.filter((d) => d.status === "failed");
-    if (failedDownloads.length === 0) return;
+  const handleClearFailed = () => {
+    const ids = visibleIds("failed");
+    if (ids.length === 0) return;
 
     openConfirmDialog({
       title: t('menu.confirmClearFailed.title'),
-      description: t('menu.confirmClearFailed.description', { n: failedDownloads.length }),
+      description: t('menu.confirmClearFailed.description', { n: ids.length }),
       confirmLabel: t('common.clear'),
       cancelLabel: t('common.cancel'),
       variant: "destructive",
       onConfirm: async () => {
-        for (const d of failedDownloads) {
-          removeDownload(d.id);
-          if (isTauri()) {
-            try {
-              // eslint-disable-next-line no-await-in-loop
-              await invoke("delete_download", { id: d.id, delete_file: false });
-            } catch (err) {
-              console.error(`Failed to delete download ${d.id}:`, err);
-            }
-          }
-        }
-        toast.success(t('toasts.clearedFailed', { n: failedDownloads.length }));
+        const removed = await clearDownloads(ids, "failed");
+        if (removed > 0) toast.success(t('toasts.clearedFailed', { n: removed }));
       },
     });
   };
@@ -375,8 +263,8 @@ export function MenuBar() {
     }
   };
 
-  const startDisabled = !canStartAny || startableQueues.length === 0;
-  const pauseDisabled = !canPauseAny || pausableQueues.length === 0;
+  const startDisabled = startableQueues.length === 0;
+  const pauseDisabled = pausableQueues.length === 0;
 
   return (
     <div className="flex items-center gap-1 px-4 py-2 border-b bg-card/50 backdrop-blur-sm">
@@ -509,11 +397,11 @@ export function MenuBar() {
             <MenuButton icon={MoreHorizontal} label={t('menu.tools')} />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuItem onClick={handleExportData}>
+            <DropdownMenuItem onClick={() => void exportDownloads()}>
               <DownloadIcon className="h-4 w-4 mr-2" />
               {t('menu.exportData')}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={handleImportData}>
+            <DropdownMenuItem onClick={() => void importDownloads()}>
               <Upload className="h-4 w-4 mr-2" />
               {t('menu.importData')}
             </DropdownMenuItem>

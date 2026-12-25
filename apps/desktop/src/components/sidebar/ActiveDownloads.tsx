@@ -1,11 +1,13 @@
-import { useState, useMemo, useCallback } from "react";
+import { useState, useCallback } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { motion, AnimatePresence } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { ChevronDown, ChevronRight, Download, Pause, Play, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Progress } from "@/components/ui/progress";
 import { Button } from "@/components/ui/button";
+import { cancelDownload } from "@/lib/download-actions";
 import { useDownloadStore } from "@/stores/downloads";
 import { formatSpeed, cn } from "@/lib/utils";
 import type { DownloadStatus } from "@/types";
@@ -16,14 +18,13 @@ const isTauri = () => typeof window !== 'undefined' && (window as any).__TAURI_I
 export function ActiveDownloads() {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(true);
-  const downloads = useDownloadStore((s) => s.downloads);
   const updateStatus = useDownloadStore((s) => s.updateStatus);
-  
-  const activeDownloads = useMemo(() => 
-    Array.from(downloads.values()).filter(
-      (d) => d.status === "downloading" || d.status === "paused"
-    ),
-    [downloads]
+  const activeDownloads = useDownloadStore(
+    useShallow((s) =>
+      Array.from(s.downloads.values()).filter(
+        (d) => d.status === "downloading" || d.status === "paused"
+      )
+    )
   );
 
   if (activeDownloads.length === 0) {
@@ -130,18 +131,14 @@ function ActiveDownloadItem({
   }, [id, isPaused, updateStatus, t]);
 
   const handleCancel = useCallback(async () => {
-    updateStatus(id, "cancelled", null);
-
-    if (isTauri()) {
-      try {
-        await invoke("cancel_download", { id });
-        toast.success(t('toasts.downloadCancelled'));
-      } catch (err) {
-        console.error("Failed to cancel:", err);
-        toast.error(t('toasts.cancelFailed'));
-      }
+    try {
+      await cancelDownload(id);
+      toast.success(t('toasts.downloadCancelled'));
+    } catch (err) {
+      console.error("Failed to cancel:", err);
+      toast.error(t('toasts.cancelFailed'));
     }
-  }, [id, updateStatus, t]);
+  }, [id, t]);
 
   return (
     <div className="px-2 py-1.5 rounded-md bg-card border group min-w-0 overflow-hidden">

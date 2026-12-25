@@ -1,5 +1,6 @@
 import { useDraggable } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
+import { isFromOutside } from "@/lib/utils";
 
 interface DraggableDownloadItemProps {
   id: string;
@@ -24,7 +25,15 @@ export function DraggableDownloadItem({ id, children, data }: DraggableDownloadI
   };
 
   return (
-    <div ref={setNodeRef} style={style} {...listeners} {...attributes}>
+    <div
+      ref={setNodeRef}
+      style={style}
+      {...listeners}
+      onPointerDown={(e) => {
+        if (!isFromOutside(e)) listeners?.onPointerDown?.(e);
+      }}
+      {...attributes}
+    >
       {children}
     </div>
   );

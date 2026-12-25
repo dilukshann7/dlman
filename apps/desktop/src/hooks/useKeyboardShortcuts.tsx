@@ -1,15 +1,12 @@
-import { useEffect, useCallback, useMemo } from "react";
+import { useEffect, useCallback } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { useTranslation } from "react-i18next";
 import { useUIStore } from "@/stores/ui";
-import { useDownloadStore, selectFilteredDownloads } from "@/stores/downloads";
+import { useDownloadStore, selectVisibleDownloads } from "@/stores/downloads";
 import { useQueueStore } from "@/stores/queues";
 import { useCategoryStore } from "@/stores/categories";
 import { useSettingsStore } from "@/stores/settings";
-import { useShallow } from "zustand/react/shallow";
-import { parseUrls } from "@/lib/utils";
-import { setPendingClipboardUrls } from "@/lib/events";
 
 // Check if we're in Tauri context
 const isTauri = () => typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__ !== undefined;
@@ -26,41 +23,19 @@ interface KeyboardShortcut {
 
 export function useKeyboardShortcuts() {
   const { t } = useTranslation();
+  // Shortcuts read the lists when a key is pressed; subscribing here would
+  // render the whole app for every progress update.
   const {
     setShowNewDownloadDialog,
     setShowBatchImportDialog,
     setShowSettingsDialog,
     setShowQueueManagerDialog,
     setShowBulkDeleteDialog,
-  } = useUIStore();
+  } = useUIStore.getState();
 
-  const { selectAll, clearSelection, selectedIds } = useDownloadStore();
-  const baseFilteredDownloads = useDownloadStore(useShallow(selectFilteredDownloads));
-  
-  // Get selected queue and category to filter downloads the same way MainContent does
-  const selectedQueueId = useQueueStore((s) => s.selectedQueueId);
-  const selectedCategoryId = useCategoryStore((s) => s.selectedCategoryId);
-  
   // Check if dev mode is enabled for devtools shortcut
   const devMode = useSettingsStore((s) => s.settings.dev_mode);
   
-  // Apply same filtering as MainContent - visible downloads only
-  const visibleDownloads = useMemo(() => {
-    let filtered = baseFilteredDownloads;
-
-    // Filter by queue
-    if (selectedQueueId !== null) {
-      filtered = filtered.filter((d) => d.queue_id === selectedQueueId);
-    }
-
-    // Filter by category
-    if (selectedCategoryId !== null) {
-      filtered = filtered.filter((d) => d.category_id === selectedCategoryId);
-    }
-
-    return filtered;
-  }, [baseFilteredDownloads, selectedQueueId, selectedCategoryId]);
-
   const shortcuts: KeyboardShortcut[] = [
     // New download
     {
@@ -95,42 +70,30 @@ export function useKeyboardShortcuts() {
     {
       key: "a",
       metaKey: true,
-      action: () => selectAll(visibleDownloads.map(d => d.id)),
+      action: () => {
+        const state = useDownloadStore.getState();
+        const visible = selectVisibleDownloads(
+          state,
+          useQueueStore.getState().selectedQueueId,
+          useCategoryStore.getState().selectedCategoryId
+        );
+        state.selectAll(visible.map((d) => d.id));
+      },
       description: "Select All",
     },
     // Deselect all
     {
       key: "Escape",
-      action: () => clearSelection(),
+      action: () => useDownloadStore.getState().clearSelection(),
       description: "Clear Selection",
     },
-    // Paste from clipboard
-    {
-      key: "v",
-      metaKey: true,
-      action: async () => {
-        try {
-          const text = await navigator.clipboard.readText();
-          const urls = parseUrls(text);
-          if (urls.length === 0) return;
-          
-          setPendingClipboardUrls(urls);
-          if (urls.length === 1) {
-            setShowNewDownloadDialog(true);
-          } else {
-            setShowBatchImportDialog(true);
-          }
-        } catch (err) {
-          console.error("Clipboard read failed:", err);
-        }
-      },
-      description: "Paste URL",
-    },
+    // Ctrl/Cmd+V is handled by the paste event in App.tsx, which also sees links
+    // copied as formatted text. A shortcut here would suppress that event.
     // Delete selected downloads
     {
       key: "Delete",
       action: () => {
-        if (selectedIds.size === 0) return;
+        if (useDownloadStore.getState().selectedIds.size === 0) return;
         setShowBulkDeleteDialog(true);
       },
       description: "Delete Selected",
@@ -139,7 +102,7 @@ export function useKeyboardShortcuts() {
     {
       key: "Backspace",
       action: () => {
-        if (selectedIds.size === 0) return;
+        if (useDownloadStore.getState().selectedIds.size === 0) return;
         setShowBulkDeleteDialog(true);
       },
       description: "Delete Selected",

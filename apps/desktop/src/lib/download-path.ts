@@ -28,16 +28,43 @@ export async function resolvePath(path: string): Promise<string> {
   return path;
 }
 
+/** The folder from the settings, with ~ resolved to the actual home directory */
+async function getConfiguredBasePath(): Promise<string> {
+  const settings = useSettingsStore.getState().settings;
+  return await resolvePath(settings.default_download_path || '~/Downloads/DLMan');
+}
+
+const LAST_PATH_KEY = 'dlman-last-path';
+
 /**
- * Get the default base download path from settings
- * This uses the user's configured default_download_path
+ * Remember a folder the user picked for a download, so the next one proposes it.
+ * Does nothing unless "Remember last used path" is on.
+ */
+export async function rememberDownloadPath(path: string): Promise<void> {
+  if (!useSettingsStore.getState().settings.remember_last_path || !path.trim()) return;
+  // Kept with the default folder of that time: changing the default starts over.
+  const base = await getConfiguredBasePath();
+  try {
+    localStorage.setItem(LAST_PATH_KEY, JSON.stringify({ path, base }));
+  } catch (err) {
+    console.warn('Could not remember the download folder:', err);
+  }
+}
+
+/**
+ * Get the folder to propose for a download without a category: the last one the
+ * user picked if that is remembered, otherwise the configured default_download_path
  */
 export async function getDefaultBasePath(): Promise<string> {
-  const settings = useSettingsStore.getState().settings;
-  const basePath = settings.default_download_path || '~/Downloads/DLMan';
-  
-  // Resolve ~ to actual home directory
-  return await resolvePath(basePath);
+  const base = await getConfiguredBasePath();
+  if (!useSettingsStore.getState().settings.remember_last_path) return base;
+  try {
+    const last = JSON.parse(localStorage.getItem(LAST_PATH_KEY) ?? 'null');
+    if (last?.base === base && typeof last.path === 'string') return last.path;
+  } catch {
+    // Unreadable: use the default
+  }
+  return base;
 }
 
 /**
@@ -46,15 +73,9 @@ export async function getDefaultBasePath(): Promise<string> {
  * - Otherwise, use settings.default_download_path + /CategoryName
  */
 export async function getCategoryDownloadPath(catId: string | null): Promise<string> {
-  const basePath = await getDefaultBasePath();
-  
-  if (!catId) {
-    return basePath;
-  }
-  
-  const category = useCategoryStore.getState().categories.get(catId);
+  const category = catId ? useCategoryStore.getState().categories.get(catId) : undefined;
   if (!category) {
-    return basePath;
+    return await getDefaultBasePath();
   }
   
   // If category has a custom path, use it (resolve it too)
@@ -63,7 +84,7 @@ export async function getCategoryDownloadPath(catId: string | null): Promise<str
   }
   
   // Otherwise, add category folder to base path
-  return `${basePath}/${category.name}`;
+  return `${await getConfiguredBasePath()}/${category.name}`;
 }
 
 /**

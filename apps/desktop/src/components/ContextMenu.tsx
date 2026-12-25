@@ -140,7 +140,7 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
 export function useGlobalContextMenu() {
   const { t } = useTranslation();
   const { showContextMenu, hideContextMenu } = useContextMenu();
-  const { setShowNewDownloadDialog, setShowBatchImportDialog, setShowQueueManagerDialog, setShowSettingsDialog } = useUIStore();
+  const { setShowNewDownloadDialog, setShowBatchImportDialog, setShowQueueManagerDialog, setShowSettingsDialog } = useUIStore.getState();
 
   const handleGlobalContextMenu = useCallback((e: React.MouseEvent) => {
     // Check if this is a right-click on a specific context-menu component

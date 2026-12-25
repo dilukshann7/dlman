@@ -11,10 +11,11 @@ import {
 } from "@dnd-kit/core";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { moveDownloadsToQueue } from "@/lib/download-actions";
 import { useUIStore } from "@/stores/ui";
 import { useDownloadStore } from "@/stores/downloads";
 import { useCategoryStore } from "@/stores/categories";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -32,9 +33,11 @@ interface DndProviderProps {
 
 export function DndProvider({ children }: DndProviderProps) {
   const { t } = useTranslation();
-  const { setIsDragging } = useUIStore();
-  const { moveToQueue, selectedIds, updateDownload } = useDownloadStore();
-  const { categories } = useCategoryStore();
+  // This wraps the whole app, so it must not render for every progress update
+  const { setIsDragging } = useUIStore.getState();
+  const selectedIds = useDownloadStore((s) => s.selectedIds);
+  const updateDownload = useDownloadStore((s) => s.updateDownload);
+  const categories = useCategoryStore((s) => s.categories);
   const [activeItem, setActiveItem] = useState<DndItem | null>(null);
   
   const sensors = useSensors(
@@ -71,32 +74,35 @@ export function DndProvider({ children }: DndProviderProps) {
           : [downloadId];
         
         if (destinationType === "queue") {
-          moveToQueue(idsToMove, destinationId);
-          toast.success(t('toasts.movedToQueueN', { n: idsToMove.length }));
+          void moveDownloadsToQueue(idsToMove, destinationId);
         } else if (destinationType === "category") {
           const category = categories.get(destinationId);
           if (category) {
+            const { downloads } = useDownloadStore.getState();
             // Update local state immediately
             idsToMove.forEach((id) => {
               updateDownload(id, { category_id: destinationId });
             });
             
             // Update backend
-            idsToMove.forEach(async (id) => {
+            void Promise.all(idsToMove.map(async (id) => {
               try {
                 await invoke("update_download", { 
                   id, 
                   updates: { category_id: destinationId }
                 });
+                return true;
               } catch (err) {
                 console.error("Failed to update download category:", err);
                 // Revert local state on failure
-                updateDownload(id, { category_id: null }); // or previous value, but we don't have it
-                toast.error(t('toasts.moveToCategoryFailed'));
+                updateDownload(id, { category_id: downloads.get(id)?.category_id ?? null });
+                return false;
               }
+            })).then((results) => {
+              const moved = results.filter(Boolean).length;
+              if (moved > 0) toast.success(t('toasts.movedToCategoryN', { n: moved, category: category.name }));
+              if (moved < results.length) toast.error(t('toasts.moveToCategoryFailed'));
             });
-
-            toast.success(t('toasts.movedToCategoryN', { n: idsToMove.length, category: category.name }));
           }
         }
       }

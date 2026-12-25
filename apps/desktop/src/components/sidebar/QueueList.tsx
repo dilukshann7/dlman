@@ -13,8 +13,6 @@ import {
   Pause,
   Clock,
 } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
-import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +29,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import { deleteQueue, pauseQueue, startQueue } from "@/lib/download-actions";
 import { useQueueStore, useQueuesArray, DEFAULT_QUEUE_ID } from "@/stores/queues";
 import { cn } from "@/lib/utils";
 import { QueueDialog } from "@/components/dialogs/QueueDialog";
@@ -44,7 +43,7 @@ export function QueueList() {
   const [editingQueue, setEditingQueue] = useState<Queue | null>(null);
   const [showQueueDialog, setShowQueueDialog] = useState(false);
   const queues = useQueuesArray();
-  const { selectedQueueId, setSelectedQueue, removeQueue } = useQueueStore();
+  const { selectedQueueId, setSelectedQueue } = useQueueStore();
   const { schedules } = useQueueSchedules();
 
   const handleAddQueue = useCallback(() => {
@@ -58,30 +57,8 @@ export function QueueList() {
   }, []);
 
   const handleDeleteQueue = useCallback((queue: Queue) => {
-    if (queue.id !== DEFAULT_QUEUE_ID) {
-      removeQueue(queue.id);
-    }
-  }, [removeQueue]);
-
-  const handleStartQueue = useCallback(async (queue: Queue) => {
-    try {
-      await invoke('start_queue', { id: queue.id });
-      toast.success(t('toasts.queueStarted', { name: queue.name }));
-    } catch (error) {
-      console.error('Failed to start queue:', error);
-      toast.error(t('toasts.queueStartFailed'));
-    }
-  }, [t]);
-
-  const handlePauseQueue = useCallback(async (queue: Queue) => {
-    try {
-      await invoke('stop_queue', { id: queue.id });
-      toast.success(t('toasts.queueStopped', { name: queue.name }));
-    } catch (error) {
-      console.error('Failed to stop queue:', error);
-      toast.error(t('toasts.queueStopFailed'));
-    }
-  }, [t]);
+    void deleteQueue(queue.id);
+  }, []);
 
   return (
     <>
@@ -140,8 +117,8 @@ export function QueueList() {
                       onClick={() => setSelectedQueue(queue.id)}
                       onEdit={() => handleEditQueue(queue)}
                       onDelete={() => handleDeleteQueue(queue)}
-                      onStart={() => handleStartQueue(queue)}
-                      onPause={() => handlePauseQueue(queue)}
+                      onStart={() => void startQueue(queue.id, queue.name)}
+                      onPause={() => void pauseQueue(queue.id, queue.name)}
                     />
                   </DroppableSidebarItem>
                 ))}

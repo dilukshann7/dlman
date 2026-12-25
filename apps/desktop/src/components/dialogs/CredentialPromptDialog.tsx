@@ -14,6 +14,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { useCredentialsStore } from '@/stores/credentials';
+import { appliesTo, protocolOf } from '@/lib/credential-protocol';
+import { toast } from '@/lib/toast';
 import { invoke } from '@tauri-apps/api/core';
 
 /**
@@ -39,7 +41,7 @@ export function CredentialPromptDialog() {
   useEffect(() => {
     if (pendingRequest) {
       const existing = credentials.find(
-        (c) => c.enabled && c.domain === pendingRequest.domain
+        (c) => c.enabled && c.domain === pendingRequest.domain && appliesTo(c, pendingRequest.url)
       );
       if (existing) {
         setUsername(existing.username);
@@ -82,7 +84,7 @@ export function CredentialPromptDialog() {
           await addCredential({
             id: crypto.randomUUID(),
             domain: pendingRequest.domain,
-            protocol: 'https',
+            protocol: protocolOf(pendingRequest.url),
             username,
             password,
             enabled: true,
@@ -93,15 +95,19 @@ export function CredentialPromptDialog() {
         }
       }
 
-      // Retry the download — the engine will pick up the saved credentials
-      await invoke('retry_download', { id: pendingRequest.downloadId });
+      // Retry with exactly this login, whether or not it was saved
+      await invoke('retry_download', {
+        id: pendingRequest.downloadId,
+        credentials: { username, password },
+      });
 
       handleClose();
     } catch (err) {
       console.error('Failed to submit credentials:', err);
+      toast.error(t('toasts.restartFailed'));
       setSubmitting(false);
     }
-  }, [pendingRequest, username, password, remember, existingCredId, credentials, addCredential, updateCredential, handleClose]);
+  }, [pendingRequest, username, password, remember, existingCredId, credentials, addCredential, updateCredential, handleClose, t]);
 
   if (!isOpen) return null;
 

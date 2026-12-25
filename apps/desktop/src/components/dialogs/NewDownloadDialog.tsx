@@ -1,5 +1,5 @@
 import { useYoutubeInspection } from '@/hooks/useYoutubeInspection';
-import { useWebMediaInspection } from '@/hooks/useWebMediaInspection';
+import { isClassificationFailure, useWebMediaInspection } from '@/hooks/useWebMediaInspection';
 import { MediaToolsPrompt } from '@/components/settings/MediaToolsPrompt';
 import { webMediaFilename } from '../../../../../shared/web-media.mjs';
 import { webMediaExtensionContext } from '@/lib/web-media-context';
@@ -8,7 +8,6 @@ import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { motion, AnimatePresence } from 'framer-motion';
-import { toast } from 'sonner';
 import { useTranslation } from 'react-i18next';
 import {
   Link, 
@@ -51,8 +50,10 @@ import { useUIStore } from '@/stores/ui';
 import { useQueuesArray, useQueueStore } from '@/stores/queues';
 import { useDownloadStore } from '@/stores/downloads';
 import { useCategoryStore } from '@/stores/categories';
-import { getPendingClipboardUrls, getPendingDropUrls, getPendingCookies, getPendingMediaMeta, getPendingSourcePage } from '@/lib/events';
-import { getDefaultBasePath, getCategoryDownloadPath, detectCategoryFromFilename } from '@/lib/download-path';
+import { dismissHandoff, handoffAdded, handoffRejected, takeHandoff, touchHandoff } from '@/lib/browser-handoff';
+import { getPendingClipboardUrls, getPendingDropUrls, getPendingCookies, getPendingIntake, getPendingMediaMeta, getPendingSourcePage, type BrowserIntake } from '@/lib/events';
+import { toast } from '@/lib/toast';
+import { getDefaultBasePath, getCategoryDownloadPath, detectCategoryFromFilename, rememberDownloadPath } from '@/lib/download-path';
 import type { LinkInfo, Download as DownloadType } from '@/types';
 
 // Check if we're in Tauri context
@@ -68,10 +69,7 @@ export function NewDownloadDialog() {
   const queues = useQueuesArray();
   const selectedQueueId = useQueueStore((s) => s.selectedQueueId);
   const setSelectedQueue = useQueueStore((s) => s.setSelectedQueue);
-  const categories = useMemo(
-    () => useCategoryStore.getState().categories,
-    []
-  );
+  const categories = useCategoryStore((s) => s.categories);
   const updateCategory = useCategoryStore((s) => s.updateCategory);
   const setSelectedCategory = useCategoryStore((s) => s.setSelectedCategory);
   const selectedCategoryId = useCategoryStore((s) => s.selectedCategoryId);
@@ -98,6 +96,7 @@ export function NewDownloadDialog() {
   const [rememberPathForCategory, setRememberPathForCategory] = useState(false);
   const [pathCustomized, setPathCustomized] = useState(false);
   const categoryCustomizedRef = useRef(false);
+  const defaultPathRef = useRef<Promise<void>>(Promise.resolve());
   const webMediaNamedRef = useRef(false);
   // Track if user has manually customized the path (ref for logic, state for UI reactivity)
   const pathCustomizedRef = useRef(false);
@@ -107,6 +106,9 @@ export function NewDownloadDialog() {
   const [sourcePageUrl, setSourcePageUrl] = useState<string | undefined>(undefined);
   const [browserCookies, setBrowserCookies] = useState<string | undefined>(undefined);
   const [browserIntakeUrl, setBrowserIntakeUrl] = useState<string | undefined>(undefined);
+  const [browserIntake, setBrowserIntake] = useState<BrowserIntake | undefined>(undefined);
+  // The address the user chose to download as it is, although it could not be checked
+  const [plainFileUrl, setPlainFileUrl] = useState<string | undefined>(undefined);
   // Media metadata for HLS/DASH streaming downloads (from browser extension)
   const [mediaMeta, setMediaMeta] = useState<{
     media_quality?: import('../../../../../shared/web-media.mjs').WebMediaQualityHint;
@@ -124,7 +126,14 @@ export function NewDownloadDialog() {
   const webMediaContext = useMemo(() => webMediaExtensionContext(url, browserIntakeUrl,
     { media: mediaMeta, sourcePageUrl, cookies: browserCookies }),
   [url, browserIntakeUrl, mediaMeta, sourcePageUrl, browserCookies]);
-  const webMedia = useWebMediaInspection(url, showNewDownloadDialog, webMediaContext, mediaMeta?.web_media_selection);
+  // Details of a file that the browser had already started to download
+  const browserFile = browserIntake?.isFile && url === browserIntakeUrl ? browserIntake : undefined;
+  const browserSession = !!browserFile || (!!browserCookies && url === browserIntakeUrl);
+  const webMedia = useWebMediaInspection(url, showNewDownloadDialog, webMediaContext, mediaMeta?.web_media_selection, {
+    confirmedFile: !!browserFile || url === plainFileUrl,
+    immediate: url === browserIntakeUrl,
+    userAgent: browserIntake?.userAgent,
+  });
   const webMediaUnavailable = webMedia.enabled && (webMedia.loading || !!webMedia.error
     || (!webMedia.file && !webMedia.selection) || webMedia.capture.waiting
     || (!!webMedia.capture.capture && !webMedia.capture.sourceId && webMedia.capture.capture.status === 'ready'));
@@ -167,6 +176,8 @@ export function NewDownloadDialog() {
     setBrowserCookies(cookies);
     setBrowserIntakeUrl(pendingUrls[0]);
     setSourcePageUrl(getPendingSourcePage());
+    setBrowserIntake(getPendingIntake());
+    setPlainFileUrl(undefined);
     
     // Check for media metadata (HLS/DASH streaming)
     const meta = getPendingMediaMeta();
@@ -197,13 +208,28 @@ export function NewDownloadDialog() {
     setQueueId(selectedQueueId ?? DEFAULT_QUEUE_ID);
     
     // Set default path
-    initializeDefaultPath();
+    defaultPathRef.current = initializeDefaultPath();
   }, [showNewDownloadDialog, selectedQueueId, urlIntakeNonce]);
 
   const initializeDefaultPath = async () => {
     const basePath = await getDefaultBasePath();
     setDestination(basePath);
   };
+
+  // A selected category may be deleted while the dialog is open
+  useEffect(() => {
+    if (categoryId && !categories.has(categoryId)) setCategoryId(null);
+  }, [categories, categoryId]);
+
+  // Browser credentials and context belong only to the link they came with, and
+  // the browser continues with that download if the user enters another one.
+  const clearBrowserContext = useCallback(() => {
+    setMediaMeta(undefined);
+    setBrowserCookies(undefined);
+    setSourcePageUrl(undefined);
+    setBrowserIntake(undefined);
+    dismissHandoff();
+  }, []);
 
   // Update category and path when filename changes (auto-detect)
   const updateCategoryFromFilename = useCallback(async (newFilename: string) => {
@@ -214,7 +240,8 @@ export function NewDownloadDialog() {
       // Only update path if user hasn't customized it
       if (!pathCustomizedRef.current) {
         const newPath = await getCategoryDownloadPath(detectedCategory.id);
-        setDestination(newPath);
+        await defaultPathRef.current; // The default must not replace it afterwards.
+        if (!pathCustomizedRef.current && !categoryCustomizedRef.current) setDestination(newPath);
       }
     }
   }, []);
@@ -246,6 +273,8 @@ export function NewDownloadDialog() {
 
   // Get the effective filename to use (custom if edited, otherwise probed)
   const effectiveFilename = filenameEdited && customFilename ? customFilename : filename;
+  const filenameEditedRef = useRef(filenameEdited);
+  filenameEditedRef.current = filenameEdited;
 
   // Standalone t() (not nested in another t()'s args) so i18next-parser sees it.
   const thisCategoryLabel = t('newDownload.thisCategory');
@@ -273,6 +302,17 @@ export function NewDownloadDialog() {
       return;
     }
 
+    if (browserFile?.filename) {
+      // The browser knows the file, possibly from a session or a one-time link
+      // that a request from here would not have, or would use up.
+      setIsProbing(false); setRequiresAuth(false); setProbeError(null);
+      setFilename(browserFile.filename);
+      setCustomFilename((previous) => filenameEditedRef.current ? previous : browserFile.filename!);
+      setFileSize(browserFile.size ?? null);
+      void updateCategoryFromFilename(browserFile.filename);
+      return;
+    }
+
     let cancelled = false;
 
     const timer = setTimeout(async () => {
@@ -286,7 +326,12 @@ export function NewDownloadDialog() {
         if (cancelled) return;
         const info = results[0];
 
-        if (info?.error) {
+        if (browserSession && (!info || info.error || info.requires_auth || info.content_type?.startsWith('text/html'))) {
+          // The check has no access to the browser's session. A login page says
+          // nothing about the file, so its name and size must not be used.
+          setFilename('');
+          setFileSize(browserFile?.size ?? null);
+        } else if (info?.error) {
           setProbeError(info.error);
           setFilename('');
           setFileSize(null);
@@ -312,10 +357,8 @@ export function NewDownloadDialog() {
           }
           setFilename(probedName);
           // Only set custom filename if user hasn't edited it
-          if (!filenameEdited) {
-            setCustomFilename(probedName);
-          }
-          setFileSize(info.size ?? null);
+          setCustomFilename((previous) => filenameEditedRef.current ? previous : probedName);
+          setFileSize(info.size ?? browserFile?.size ?? null);
           setProbeError(null);
           setRequiresAuth(info.requires_auth ?? false);
           // Auto-detect category from filename
@@ -328,25 +371,25 @@ export function NewDownloadDialog() {
         if (cancelled) return;
         setIsProbing(false);
       }
-    }, 500);
+    }, url === browserIntakeUrl ? 0 : 500);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [url, probeTrigger, updateCategoryFromFilename, showNewDownloadDialog, mediaMeta, t, webMedia.enabled, webMedia.file]);
+  }, [url, probeTrigger, updateCategoryFromFilename, showNewDownloadDialog, mediaMeta, t, webMedia.enabled, webMedia.file, browserFile, browserSession, browserIntakeUrl]);
 
   const handlePasteFromClipboard = useCallback(async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text && (text.startsWith('http://') || text.startsWith('https://'))) {
-        setMediaMeta(undefined); setBrowserCookies(undefined); setSourcePageUrl(undefined);
+        clearBrowserContext();
         setUrl(text);
       }
     } catch (err) {
       console.error('Failed to read clipboard:', err);
     }
-  }, []);
+  }, [clearBrowserContext]);
 
   const handleBrowseDestination = useCallback(async () => {
     // Check if we're in Tauri context
@@ -451,6 +494,7 @@ export function NewDownloadDialog() {
     
     // Add optimistically and close dialog immediately for snappy UX
     addDownload(optimisticDownload);
+    const handoffId = takeHandoff();
     setShowNewDownloadDialog(false);
     
     // Show immediate feedback
@@ -464,6 +508,7 @@ export function NewDownloadDialog() {
     if (rememberPathForCategory && categoryId) {
       updateCategory(categoryId, { customPath: destination });
     }
+    if (pathCustomizedRef.current) void rememberDownloadPath(destination);
     
     // Navigate to the download's view so user can see it
     // 1. Reset filter to "all" so the new download is visible
@@ -484,27 +529,29 @@ export function NewDownloadDialog() {
     // We just need to swap our temp ID for the real one
     if (isTauri()) {
       try {
+        let added: DownloadType;
         if (youtube.enabled && youtube.selection && youtube.inspectionId) {
-          await invoke<DownloadType>('start_youtube_download', {
+          added = await invoke<DownloadType>('start_youtube_download', {
             url, inspection_id: refreshedInspectionId, selection: youtube.selection,
             destination, queue_id: queueId, category_id: categoryId || null,
             filename: filenameToUse || null, start_later: startLater,
           });
         } else if (webMedia.enabled && webMedia.selection && webInspectionId) {
-          await invoke<DownloadType>('start_web_media_download', {
+          added = await invoke<DownloadType>('start_web_media_download', {
             url: webMedia.transferUrl, inspection_id: webInspectionId, selection: webMedia.selection,
             destination, queue_id: queueId, category_id: categoryId || null,
             filename: filenameToUse || null, start_later: startLater,
           });
         } else {
           // Regular download — standard flow
-          const probedInfo = (filenameToUse || fileSize) ? {
+          const finalUrl = url === browserIntakeUrl ? browserIntake?.finalUrl : undefined;
+          const probedInfo = (filenameToUse || fileSize || finalUrl) ? {
             filename: filenameToUse || undefined,
             size: fileSize ?? undefined,
-            final_url: undefined,
+            final_url: finalUrl,
           } : undefined;
 
-          await invoke<DownloadType>('add_download', {
+          added = await invoke<DownloadType>('add_download', {
             url,
             destination,
             queue_id: queueId,
@@ -512,9 +559,11 @@ export function NewDownloadDialog() {
             probed_info: probedInfo,
             start_later: startLater,
             cookies: browserCookies || undefined,
+            user_agent: browserIntake?.userAgent,
             source_page_url: sourcePageUrl || undefined,
           });
         }
+        if (handoffId) handoffAdded(handoffId, added.id, startLater);
         
         // Remove our optimistic placeholder - the real download is added via DownloadAdded event
         // which also properly tracks status changes from the backend
@@ -523,6 +572,7 @@ export function NewDownloadDialog() {
         // The backend emits DownloadAdded which adds it, then DownloadStatusChanged updates status
       } catch (err) {
         console.error('Backend add_download failed:', err);
+        if (handoffId) handoffRejected(handoffId);
         // Remove the optimistic download on error
         removeDownload(tempId);
         // Show error with details
@@ -530,7 +580,7 @@ export function NewDownloadDialog() {
         toast.error(t('toasts.addDownloadFailed'), { description: errorMsg });
       }
     }
-  }, [url, destination, queueId, categoryId, filename, customFilename, filenameEdited, fileSize, browserCookies, sourcePageUrl, mediaMeta, youtube, youtubeUnavailable, webMedia, webMediaUnavailable, submissionKey, addDownload, removeDownload, setShowNewDownloadDialog, rememberPathForCategory, updateCategory, selectedCategoryId, setSelectedCategory, setFilter, setSelectedQueue, selectedQueueId, t]);
+  }, [url, destination, queueId, categoryId, filename, customFilename, filenameEdited, fileSize, browserCookies, browserIntake, browserIntakeUrl, sourcePageUrl, mediaMeta, youtube, youtubeUnavailable, webMedia, webMediaUnavailable, submissionKey, addDownload, removeDownload, setShowNewDownloadDialog, rememberPathForCategory, updateCategory, selectedCategoryId, setSelectedCategory, setFilter, setSelectedQueue, selectedQueueId, t]);
 
   const formatFileSize = (bytes: number) => {
     if (bytes >= 1024 * 1024 * 1024) {
@@ -547,7 +597,11 @@ export function NewDownloadDialog() {
 
   return (
     <Dialog open={showNewDownloadDialog} onOpenChange={setShowNewDownloadDialog}>
-      <DialogContent className="sm:max-w-[540px] max-h-[88vh] overflow-hidden flex flex-col gap-0 p-0">
+      <DialogContent
+        className="sm:max-w-[540px] max-h-[88vh] overflow-hidden flex flex-col gap-0 p-0"
+        onPointerDownCapture={touchHandoff}
+        onKeyDownCapture={touchHandoff}
+      >
         <DialogHeader className="shrink-0 flex-row items-center gap-3 space-y-0 border-b px-6 py-4">
           <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary ring-1 ring-inset ring-primary/20">
             <Download className="h-5 w-5" />
@@ -573,7 +627,7 @@ export function NewDownloadDialog() {
                 <Input
                   id="url"
                   value={url}
-                  onChange={(e) => { setMediaMeta(undefined); setBrowserCookies(undefined); setSourcePageUrl(undefined); setUrl(e.target.value); }}
+                  onChange={(e) => { clearBrowserContext(); setUrl(e.target.value); }}
                   placeholder={t('newDownload.urlPlaceholder')}
                   className="h-11 pr-10"
                 />
@@ -812,6 +866,9 @@ export function NewDownloadDialog() {
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" disabled={webMedia.loading || webMedia.capture.waiting} onClick={webMedia.retry}>{t('webMedia.retry', 'Retry')}</Button>
                 <Button size="sm" variant="outline" disabled={webMedia.capture.waiting && !webMedia.capture.extensionMissing} onClick={() => { void webMedia.capture.begin(); }}>{t('webMedia.detect', 'Detect in browser')}</Button>
+                {isClassificationFailure(webMedia.error) && !webMediaContext?.expectVideo && !webMedia.capture.capture && (
+                  <Button size="sm" variant="outline" disabled={webMedia.capture.waiting} onClick={() => setPlainFileUrl(url)}>{t('newDownload.downloadAsFile')}</Button>
+                )}
                 {webMedia.capture.waiting && <Button size="sm" variant="ghost" onClick={webMedia.capture.cancel}>{t('common.cancel', 'Cancel')}</Button>}
               </div>
               {webMedia.capture.waiting && <p className="text-xs text-muted-foreground" role="status">

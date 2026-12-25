@@ -11,7 +11,7 @@ import {
   isPermissionGranted,
   requestPermission,
   sendNotification,
-  Options as NotificationOptions,
+  type Options as NotificationOptions,
 } from '@tauri-apps/plugin-notification';
 import { useSettingsStore } from '@/stores/settings';
 import i18n from '@/i18n';
@@ -85,21 +85,27 @@ export function canSendNotifications(): boolean {
   return isTauri() && permissionGranted;
 }
 
+/** The system's own notification sound. Without a name, a notification is silent. */
+function systemSound(): string {
+  const { userAgent } = navigator;
+  if (userAgent.includes('Windows')) return 'Default';
+  if (userAgent.includes('Mac')) return 'Ping';
+  return 'message-new-instant';
+}
+
 /**
  * Helper function to send a notification with optional sound
  */
 async function sendNotificationWithOptions(
   title: string,
   body: string,
-  _playSound: boolean = true
+  playSound: boolean
 ): Promise<void> {
   try {
     const options: NotificationOptions = {
       title,
       body,
-      // On desktop, the OS handles sound based on system settings
-      // The sound property in Tauri is primarily for Android channel sounds
-      // _playSound is reserved for future platform-specific sound implementation
+      ...(playSound ? { sound: systemSound() } : {}),
     };
     
     await sendNotification(options);
@@ -188,6 +194,6 @@ export async function notifyQueueStarted(queueName: string): Promise<void> {
   await sendNotificationWithOptions(
     i18n.t('notifications.queueStarted'),
     i18n.t('notifications.queueStartedBody', { name: queueName }),
-    true
+    getNotificationSettings().notifySound
   );
 }

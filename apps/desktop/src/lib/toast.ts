@@ -3,7 +3,7 @@
  * Allows filtering which toasts are shown based on settings
  */
 
-import { toast as sonnerToast, ExternalToast } from 'sonner';
+import { toast as sonnerToast, type ExternalToast } from 'sonner';
 import { useSettingsStore } from '@/stores/settings';
 
 // Get current toast settings

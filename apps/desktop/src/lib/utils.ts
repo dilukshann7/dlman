@@ -9,6 +9,15 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 /**
+ * Whether a React event comes from a dialog or menu that a component inside this
+ * element opened. Those are shown elsewhere on the page, but React still passes
+ * their events up through the component that opened them.
+ */
+export function isFromOutside(e: { currentTarget: EventTarget; target: EventTarget }): boolean {
+  return !(e.currentTarget as Node).contains(e.target as Node);
+}
+
+/**
  * Format bytes to human readable string
  */
 export function formatBytes(bytes: number, decimals = 2): string {

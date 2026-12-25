@@ -1,16 +1,12 @@
 import { useRef, useCallback, useEffect, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { invoke } from "@tauri-apps/api/core";
-import { toast } from "sonner";
-import { useTranslation } from "react-i18next";
 import { DraggableDownloadItem } from "@/components/dnd/DraggableDownloadItem";
 import { DownloadItem } from "@/components/downloads/DownloadItem";
+import { deleteDownloadWithToast } from "@/lib/download-actions";
 import { useDownloadStore } from "@/stores/downloads";
 import { DeleteConfirmDialog } from "@/components/dialogs/DeleteConfirmDialog";
+import { isFromOutside } from "@/lib/utils";
 import type { Download } from "@/types";
-
-// Check if we're in Tauri context
-const isTauri = () => typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__ !== undefined;
 
 interface DownloadListProps {
   downloads: Download[];
@@ -40,14 +36,12 @@ interface MarqueeDragState {
 }
 
 export function DownloadList({ downloads }: DownloadListProps) {
-  const { t } = useTranslation();
   const parentRef = useRef<HTMLDivElement>(null);
   const focusedId = useDownloadStore((s) => s.focusedId);
   const setFocusedId = useDownloadStore((s) => s.setFocusedId);
   const toggleSelected = useDownloadStore((s) => s.toggleSelected);
   const setSelected = useDownloadStore((s) => s.setSelected);
   const clearSelection = useDownloadStore((s) => s.clearSelection);
-  const removeDownload = useDownloadStore((s) => s.removeDownload);
 
   // Delete confirmation dialog state
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
@@ -58,8 +52,13 @@ export function DownloadList({ downloads }: DownloadListProps) {
   const marqueeRef = useRef<MarqueeDragState | null>(null);
   const autoScrollRafRef = useRef<number | null>(null);
 
+  // A row keeps its state, such as an open delete dialog, only with its own
+  // download: by position, a new download on top would shift them all.
+  const getItemKey = useCallback((index: number) => downloads[index].id, [downloads]);
+
   const virtualizer = useVirtualizer({
     count: downloads.length,
+    getItemKey,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 84, // Slightly larger to account for gap
     overscan: 5,
@@ -207,7 +206,7 @@ export function DownloadList({ downloads }: DownloadListProps) {
   const handlePointerDown = useCallback(
     (e: React.PointerEvent) => {
       // Primary button only.
-      if (e.button !== 0) return;
+      if (e.button !== 0 || isFromOutside(e)) return;
       const target = e.target as HTMLElement;
       // Presses on an item (drag-to-queue / click) or any interactive control
       // are not marquee starts — only empty list space is.
@@ -274,7 +273,7 @@ export function DownloadList({ downloads }: DownloadListProps) {
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (downloads.length === 0) return;
+      if (downloads.length === 0 || isFromOutside(e)) return;
 
       // Don't trigger if user is typing in an input
       const target = e.target as HTMLElement;
@@ -337,6 +336,8 @@ export function DownloadList({ downloads }: DownloadListProps) {
         }
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
+        // With a selection, the window shortcut asks about all selected items
+        if (useDownloadStore.getState().selectedIds.size > 0) return;
         // Delete focused item
         if (focusedId) {
           const download = downloads.find((d) => d.id === focusedId);
@@ -355,29 +356,9 @@ export function DownloadList({ downloads }: DownloadListProps) {
     if (!downloadToDelete) return;
 
     setShowDeleteDialog(false);
-
-    // Remove from store first
-    removeDownload(downloadToDelete.id);
-
-    if (isTauri()) {
-      try {
-        // If user chose to also delete the file, use delete_file: true
-        await invoke("delete_download", { id: downloadToDelete.id, delete_file: deleteFile });
-        if (deleteFile) {
-          toast.success(t('toasts.downloadRemovedWithFile'));
-        } else {
-          toast.success(t('toasts.downloadRemoved'));
-        }
-      } catch (err) {
-        console.error("Failed to delete download:", err);
-        toast.error(t('toasts.removeFailed'));
-      }
-    } else {
-      toast.success(t('toasts.downloadRemoved'));
-    }
-
+    await deleteDownloadWithToast(downloadToDelete.id, deleteFile);
     setDownloadToDelete(null);
-  }, [downloadToDelete, removeDownload, t]);
+  }, [downloadToDelete]);
 
   return (
     <>

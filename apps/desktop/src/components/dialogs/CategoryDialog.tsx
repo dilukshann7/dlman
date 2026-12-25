@@ -344,7 +344,8 @@ export function CategoryDialog({ open, onOpenChange, editCategory, onCategoryCre
 
 // Wrapper component that uses the UI store
 export function CategoryManagerDialog() {
-  const { showCategoryDialog, setShowCategoryDialog } = useUIStore();
+  const showCategoryDialog = useUIStore((s) => s.showCategoryDialog);
+  const setShowCategoryDialog = useUIStore((s) => s.setShowCategoryDialog);
 
   return (
     <CategoryDialog 

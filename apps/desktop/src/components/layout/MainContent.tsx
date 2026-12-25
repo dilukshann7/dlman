@@ -3,38 +3,33 @@ import { FilterBar } from "./FilterBar";
 import { SelectionToolbar } from "./SelectionToolbar";
 import { DownloadList } from "@/components/downloads/DownloadList";
 import { EmptyState } from "@/components/downloads/EmptyState";
-import { useDownloadStore, selectFilteredDownloads } from "@/stores/downloads";
+import { useDownloadStore, selectVisibleDownloads } from "@/stores/downloads";
 import { useQueueStore } from "@/stores/queues";
 import { useCategoryStore } from "@/stores/categories";
 import { useShallow } from "zustand/react/shallow";
 import { useGlobalContextMenu } from "@/components/ContextMenu";
 
 export function MainContent() {
-  const hasDownloads = useDownloadStore((s) => s.downloads.size > 0);
-  const baseFilteredDownloads = useDownloadStore(useShallow(selectFilteredDownloads));
+  const loaded = useDownloadStore((s) => s.loaded);
+  const list = useDownloadStore(
+    useShallow((s) => ({
+      downloads: s.downloads,
+      filter: s.filter,
+      searchQuery: s.searchQuery,
+      sortBy: s.sortBy,
+      sortOrder: s.sortOrder,
+    }))
+  );
   const handleContextMenu = useGlobalContextMenu();
   
   // Get selected queue and category
   const selectedQueueId = useQueueStore((s) => s.selectedQueueId);
   const selectedCategoryId = useCategoryStore((s) => s.selectedCategoryId);
-  const categories = useCategoryStore((s) => s.categories);
 
-  // Filter by queue and category
-  const downloads = useMemo(() => {
-    let filtered = baseFilteredDownloads;
-
-    // Filter by queue
-    if (selectedQueueId !== null) {
-      filtered = filtered.filter((d) => d.queue_id === selectedQueueId);
-    }
-
-    // Filter by category (based on assigned category_id)
-    if (selectedCategoryId !== null) {
-      filtered = filtered.filter((d) => d.category_id === selectedCategoryId);
-    }
-
-    return filtered;
-  }, [baseFilteredDownloads, selectedQueueId, selectedCategoryId, categories]);
+  const downloads = useMemo(
+    () => selectVisibleDownloads(list, selectedQueueId, selectedCategoryId),
+    [list, selectedQueueId, selectedCategoryId]
+  );
 
   return (
     <div 
@@ -52,9 +47,9 @@ export function MainContent() {
       <div className="flex-1 overflow-hidden min-w-0">
         {downloads.length > 0 ? (
           <DownloadList downloads={downloads} />
-        ) : (
-          <EmptyState hasAnyDownloads={hasDownloads} />
-        )}
+        ) : loaded || list.downloads.size > 0 ? (
+          <EmptyState hasAnyDownloads={list.downloads.size > 0} />
+        ) : null}
       </div>
     </div>
   );

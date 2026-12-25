@@ -3,7 +3,7 @@
 // the right dialog — so behavior is identical no matter where the links came
 // from (a dragged anchor, a dragged text selection, a paste, etc.).
 
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import i18n from '@/i18n';
 import { useUIStore } from '@/stores/ui';
 import { setPendingClipboardUrls, setPendingDropUrls } from '@/lib/events';

@@ -1,7 +1,6 @@
 import { useEffect, useCallback, useState } from "react";
 import { Toaster } from "sonner";
-import { toast } from "sonner";
-import { invoke } from "@tauri-apps/api/core";
+import { useShallow } from "zustand/react/shallow";
 import { homeDir } from "@tauri-apps/api/path";
 import { Layout } from "@/components/layout/Layout";
 import {
@@ -23,7 +22,10 @@ import { useSettingsStore, loadSettingsFromBackend } from "@/stores/settings";
 import { useUIStore } from "@/stores/ui";
 import { useDownloadStore } from "@/stores/downloads";
 import { loadCredentialsFromBackend } from "@/stores/credentials";
+import { startBackendSync } from "@/lib/backend-sync";
+import { deleteDownloads } from "@/lib/download-actions";
 import { setupEventListeners } from "@/lib/events";
+import { toast } from "@/lib/toast";
 import { ingestDroppedUrls, ingestPastedUrls, extractUrlsFromDataTransfer } from "@/lib/url-intake";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { useUpdateCheck } from "@/hooks/useUpdateCheck";
@@ -33,59 +35,53 @@ import { useTranslation } from "react-i18next";
 // Check if we're in Tauri context
 const isTauri = () => typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__ !== undefined;
 
+/** Asks before removing the selected downloads. Separate, so a selection change renders only this. */
+function BulkDelete() {
+  const { t } = useTranslation();
+  const open = useUIStore((s) => s.showBulkDeleteDialog);
+  const setOpen = useUIStore((s) => s.setShowBulkDeleteDialog);
+  const selectedDownloads = useDownloadStore(
+    useShallow((s) =>
+      Array.from(s.selectedIds)
+        .map((id) => s.downloads.get(id))
+        .filter((d): d is NonNullable<typeof d> => Boolean(d))
+    )
+  );
+
+  const handleConfirm = useCallback(async (deleteFiles: boolean) => {
+    setOpen(false);
+    const { selectedIds, downloads } = useDownloadStore.getState();
+    const ids = Array.from(selectedIds).filter((id) => downloads.has(id));
+    // Only delete files of completed downloads, and only if the user requested it
+    const { removed, files } = await deleteDownloads(
+      ids,
+      (id) => deleteFiles && downloads.get(id)?.status === 'completed'
+    );
+    if (removed === 0) return;
+    toast.success(
+      files > 0
+        ? t('toasts.bulkRemovedWithFiles', { n: removed, files })
+        : t('toasts.bulkRemoved', { n: removed })
+    );
+  }, [setOpen, t]);
+
+  return (
+    <BulkDeleteConfirmDialog
+      open={open}
+      onOpenChange={setOpen}
+      downloads={selectedDownloads}
+      onConfirm={handleConfirm}
+    />
+  );
+}
+
 function AppContent() {
   const theme = useSettingsStore((s) => s.settings.theme);
   const defaultDownloadPath = useSettingsStore((s) => s.settings.default_download_path);
   const settingsLoaded = useSettingsStore((s) => s.loaded);
   const setDefaultDownloadPath = useSettingsStore((s) => s.setDefaultDownloadPath);
-  const { showBulkDeleteDialog, setShowBulkDeleteDialog } = useUIStore();
-  const { selectedIds, downloads, removeDownload, clearSelection } = useDownloadStore();
   const [actualTheme, setActualTheme] = useState<"light" | "dark">("light");
   const { t } = useTranslation();
-
-  // Get selected downloads for bulk delete dialog
-  const selectedDownloads = Array.from(selectedIds)
-    .map(id => downloads.get(id))
-    .filter((d): d is NonNullable<typeof d> => Boolean(d));
-
-  // Handle bulk delete confirmation
-  const handleConfirmBulkDelete = useCallback(async (deleteFiles: boolean) => {
-    setShowBulkDeleteDialog(false);
-    
-    const ids = Array.from(selectedIds);
-    let successCount = 0;
-    let fileDeleteCount = 0;
-    
-    for (const id of ids) {
-      const download = downloads.get(id);
-      if (!download) continue;
-      
-      // Remove from store first
-      removeDownload(id);
-      
-      if (isTauri()) {
-        try {
-          // Only delete file for completed downloads if user requested
-          const shouldDeleteFile = deleteFiles && download.status === 'completed';
-          await invoke('delete_download', { id, delete_file: shouldDeleteFile });
-          successCount++;
-          if (shouldDeleteFile) fileDeleteCount++;
-        } catch (err) {
-          console.error(`Failed to delete download ${id}:`, err);
-        }
-      } else {
-        successCount++;
-      }
-    }
-    
-    clearSelection();
-    
-    if (fileDeleteCount > 0) {
-      toast.success(t('toasts.bulkRemovedWithFiles', { n: successCount, files: fileDeleteCount }));
-    } else {
-      toast.success(t('toasts.bulkRemoved', { n: successCount }));
-    }
-  }, [selectedIds, downloads, removeDownload, clearSelection, setShowBulkDeleteDialog, t]);
 
   // Determine actual theme for Sonner (system theme needs real detection)
   const getActualTheme = useCallback((): "light" | "dark" => {
@@ -173,6 +169,8 @@ function AppContent() {
   // Set up Tauri event listeners
   useEffect(() => {
     const cleanup = setupEventListeners();
+    // Load the lists only after the listeners were requested, so no change is missed
+    const stopSync = startBackendSync();
     
     // Listen for deep link events from browser extension
     let unlisten: (() => void) | undefined;
@@ -188,6 +186,7 @@ function AppContent() {
     }
     
     return () => {
+      stopSync();
       cleanup();
       if (unlisten) unlisten();
     };
@@ -201,6 +200,8 @@ function AppContent() {
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
         return;
       }
+      // Nor while a dialog is open: its own fields handle links
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       
       // Extract from the full clipboard payload (uri-list + plain text + HTML
       // anchor hrefs) — not just plain text. This is the reliable way to import
@@ -208,7 +209,10 @@ function AppContent() {
       // in anchor hrefs): the clipboard keeps absolutized HTML even when a drag
       // would only carry plain text.
       const urls = extractUrlsFromDataTransfer(e.clipboardData);
-      if (urls.length === 0) return;
+      if (urls.length === 0) {
+        toast.info(t('toasts.noUrlsInClipboard'));
+        return;
+      }
 
       // Prevent default paste behavior, then route through the shared intake.
       e.preventDefault();
@@ -217,7 +221,7 @@ function AppContent() {
 
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, []);
+  }, [t]);
 
   // Handle dropped URLs from DropZoneOverlay (routing + empty-drop feedback live
   // in the shared intake pipeline).
@@ -241,12 +245,7 @@ function AppContent() {
       <AboutDialog />
       <ConfirmDialog />
       <CredentialPromptDialog />
-      <BulkDeleteConfirmDialog
-        open={showBulkDeleteDialog}
-        onOpenChange={setShowBulkDeleteDialog}
-        downloads={selectedDownloads}
-        onConfirm={handleConfirmBulkDelete}
-      />
+      <BulkDelete />
       
       {/* Support Reminder */}
       <SupportReminder />

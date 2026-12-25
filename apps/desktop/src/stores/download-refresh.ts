@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import i18n from '@/i18n';
 import type { Download } from '@/types';
 import { canRefreshDownload, refreshSessionExpired } from '../../../../shared/download-refresh.mjs';

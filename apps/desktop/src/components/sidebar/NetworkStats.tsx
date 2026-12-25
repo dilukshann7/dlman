@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import { Activity } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useDownloadStore } from "@/stores/downloads";
@@ -6,19 +5,16 @@ import { formatSpeed } from "@/lib/utils";
 
 export function NetworkStats() {
   const { t } = useTranslation();
-  // Get all downloads and calculate total speed only from actively downloading items
-  const downloads = useDownloadStore((s) => s.downloads);
-
-  const totalSpeed = useMemo(() => {
+  const totalSpeed = useDownloadStore((s) => {
     let speed = 0;
-    for (const d of downloads.values()) {
+    for (const d of s.downloads.values()) {
       // Only count speed from actively downloading items
       if (d.status === "downloading" && typeof d.speed === "number") {
         speed += d.speed;
       }
     }
     return speed;
-  }, [downloads]);
+  });
 
   return (
     <div className="border-t bg-card/50 px-3 py-2">

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 
 const boundaryKey = '__dlmanWebCaptureTest';
@@ -20,8 +21,9 @@ registerHooks({
 });
 
 const { useWebMediaCapture } = await import('../src/hooks/useWebMediaCapture.ts');
-const { useWebMediaInspection } = await import('../src/hooks/useWebMediaInspection.ts');
+const { useWebMediaInspection, isClassificationFailure, isOrdinaryFileUrl } = await import('../src/hooks/useWebMediaInspection.ts');
 const { webMediaExtensionContext } = await import('../src/lib/web-media-context.ts');
+const probeSource = readFileSync(new URL('../../../crates/dlman-core/src/media/web/probe.rs', import.meta.url), 'utf8');
 function deferred() {
   let resolve, reject;
   const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
@@ -157,7 +159,8 @@ test('later sources revoke an automatic sole-source choice; explicit choices sur
 
 test('ordinary cookie-authenticated extension files remain in the ordinary file flow', async (context) => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
-  const url = 'https://files.example.com/private/archive.zip';
+  // No known file extension: those are not classified at all.
+  const url = 'https://files.example.com/private/archive';
   const extensionContext = { master_url: url, cookies: 'session=private', referrer: 'https://files.example.com/account', expectVideo: false };
   const state = harness(() => ({ id: 'file', status: 'file' }), useWebMediaInspection, [url, true, extensionContext]);
   state.render();
@@ -168,6 +171,108 @@ test('ordinary cookie-authenticated extension files remain in the ordinary file 
   assert.equal(state.render().selection, undefined);
   assert.deepEqual(state.calls[0], ['inspect_web_media', { url, referrer: extensionContext.referrer, cookies: extensionContext.cookies, page_title: undefined }]);
   state.unmount();
+});
+
+test('known files are usable at once, without a request that could use up a one-time link', () => {
+  const file = 'https://files.example.com/archive.zip?token=once';
+  for (const [url, options] of [[file, undefined], ['https://files.example.com/download/42', { confirmedFile: true }]]) {
+    const state = harness(() => { throw new Error('No request expected'); }, useWebMediaInspection,
+      [url, true, { master_url: url, cookies: 'session=private', expectVideo: false }, undefined, options]);
+    assert.equal(state.render().file, true);
+    assert.equal(state.render().loading, false);
+    assert.deepEqual(state.calls, []);
+    state.unmount();
+  }
+});
+
+test('pages, streams and media still need classification', async (context) => {
+  for (const url of ['https://a.test/watch', 'https://a.test/v/master.m3u8', 'https://a.test/v/stream.mpd',
+    'https://a.test/index.html', 'https://a.test/movie.mp4', 'https://a.test/photo.jpg', 'https://a.test/file?name=a.zip']) {
+    assert.equal(isOrdinaryFileUrl(url), false, url);
+  }
+  assert.equal(isOrdinaryFileUrl('https://a.test/dist/App-1.2.TAR.GZ#top'), true);
+  // A stream delivered under a file name keeps its video flow.
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const url = 'https://media.example.com/playlist.zip';
+  const state = harness(() => ({ id: 'file', status: 'file' }), useWebMediaInspection,
+    [url, true, { master_url: url, expectVideo: true }, undefined, { confirmedFile: true }]);
+  state.render(); context.mock.timers.tick(500);
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  assert.match(state.render().error, /No downloadable video/);
+  state.unmount();
+});
+
+test('a complete address is checked at once and polled quickly, with the browser identity', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const url = 'https://files.example.com/download/42';
+  let polls = 0;
+  const state = harness((command) => command === 'inspect_web_media' || ++polls < 3
+    ? { id: 'check', status: 'pending' } : { id: 'check', status: 'file' }, useWebMediaInspection,
+  [url, true, { master_url: url, cookies: 'session=private', expectVideo: false }, undefined, { immediate: true, userAgent: 'Browser/1' }]);
+  const settle = async () => { for (let turn = 0; turn < 12; turn++) await Promise.resolve(); };
+  state.render();
+  for (const elapsed of [0, 150, 300, 600]) { context.mock.timers.tick(elapsed); await settle(); }
+  assert.equal(state.render().file, true);
+  assert.equal(polls, 3);
+  assert.equal(state.calls[0][1].user_agent, 'Browser/1');
+  state.unmount();
+});
+
+test('a busy inspection service delays the check instead of failing it', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const url = 'https://files.example.com/download/42';
+  let busy = 2, requests = 0;
+  const start = () => harness(() => {
+    requests++;
+    if (busy-- > 0) return Promise.reject('Invalid operation: Two video inspections are already running. Try again shortly.');
+    return { id: 'check', status: 'file' };
+  }, useWebMediaInspection, [url, true, undefined, undefined, { immediate: true }]);
+  const settle = async () => { for (let turn = 0; turn < 12; turn++) await Promise.resolve(); };
+  const state = start();
+  state.render();
+  for (const elapsed of [0, 1000, 1000]) {
+    context.mock.timers.tick(elapsed); await settle();
+    if (requests < 3) { assert.equal(state.render().error, undefined); assert.equal(state.render().loading, true); }
+  }
+  assert.equal(state.render().file, true);
+  state.unmount();
+
+  // Closing the dialog stops the attempts.
+  busy = Infinity; requests = 0;
+  const closed = start();
+  closed.render(); context.mock.timers.tick(0); await settle();
+  closed.unmount();
+  context.mock.timers.tick(5000); await settle();
+  assert.equal(requests, 1);
+
+  // Otherwise the failure is shown after a while and offers the plain file.
+  requests = 0;
+  const patient = start();
+  patient.render();
+  for (let second = 0; second < 70; second++) { context.mock.timers.tick(second ? 1000 : 0); await settle(); }
+  assert.ok(requests > 50 && requests < 65, String(requests));
+  assert.equal(isClassificationFailure(patient.render().error), true);
+  patient.unmount();
+});
+
+test('only a failed check offers the plain file, never a recognised page or video', () => {
+  for (const failure of [
+    'Webpage inspection returned HTTP 403. Open the page and use Detect in browser, then Retry.',
+    'Cannot reach this webpage. Check the URL, connection, and proxy, then Retry.',
+    'Webpage inspection timed out. Check the connection and Retry.',
+    'The webpage response was interrupted. Retry inspection.',
+    'The webpage redirected too many times.',
+  ]) {
+    assert.equal(isClassificationFailure(failure), true, failure);
+    // Reported by the native side as text only.
+    assert.ok(probeSource.includes(failure.replace('403', '{}')), failure);
+  }
+  // A browser session that cannot be used for the check may still get the file.
+  assert.equal(isClassificationFailure('Invalid operation: Invalid browser Cookie header.'), true);
+  for (const failure of [undefined, 'No downloadable video found. Retry Detect in browser.', 'Selected quality is no longer available. Retry the quality list.',
+    'No supported on-demand video formats were found. Try Detect in browser while playing the video.']) {
+    assert.equal(isClassificationFailure(failure), false, failure);
+  }
 });
 
 test('extension manifests never fall back to ordinary file transfer', async (context) => {

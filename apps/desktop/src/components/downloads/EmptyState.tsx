@@ -9,7 +9,7 @@ interface EmptyStateProps {
 }
 
 export function EmptyState({ hasAnyDownloads }: EmptyStateProps) {
-  const { setShowNewDownloadDialog, setShowBatchImportDialog } = useUIStore();
+  const { setShowNewDownloadDialog, setShowBatchImportDialog } = useUIStore.getState();
   const { t } = useTranslation();
 
   if (hasAnyDownloads) {

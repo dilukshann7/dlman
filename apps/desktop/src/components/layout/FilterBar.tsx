@@ -1,5 +1,6 @@
 import { Search, ArrowUpDown, SortAsc, SortDesc, Activity, ListTodo, Folder, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useShallow } from "zustand/react/shallow";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,7 +49,18 @@ export function FilterBar() {
     setSearchQuery, 
     setSortBy, 
     setSortOrder,
-  } = useDownloadStore();
+  } = useDownloadStore(
+    useShallow((s) => ({
+      filter: s.filter,
+      searchQuery: s.searchQuery,
+      sortBy: s.sortBy,
+      sortOrder: s.sortOrder,
+      setFilter: s.setFilter,
+      setSearchQuery: s.setSearchQuery,
+      setSortBy: s.setSortBy,
+      setSortOrder: s.setSortOrder,
+    }))
+  );
 
   const queues = useQueuesArray();
   const selectedQueueId = useQueueStore((s) => s.selectedQueueId);

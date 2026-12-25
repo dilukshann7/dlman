@@ -20,7 +20,8 @@ import { AppUpdateControls } from '@/components/AppUpdateControls';
 
 export function AboutDialog() {
   const { t } = useTranslation();
-  const { showAboutDialog, setShowAboutDialog } = useUIStore();
+  const showAboutDialog = useUIStore((s) => s.showAboutDialog);
+  const setShowAboutDialog = useUIStore((s) => s.setShowAboutDialog);
   const markAboutSeen = useUpdateStore((s) => s.markAboutSeen);
   const [version, setVersion] = useState<string>('...');
 

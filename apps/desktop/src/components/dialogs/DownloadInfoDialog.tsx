@@ -46,15 +46,14 @@ import { useQueueStore } from '@/stores/queues';
 import { useCategoryStore } from '@/stores/categories';
 import { useDownloadRefresh } from "@/stores/download-refresh";
 import { canRefreshDownload } from "../../../../../shared/download-refresh.mjs";
-import { useDownloadStore } from '@/stores/downloads';
-import type { Download } from '@/types';
+import { useDownloadStore, type DownloadWithProgress } from '@/stores/downloads';
 import { ChecksumCheck } from '@/components/downloads/ChecksumCheck';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 
 interface DownloadInfoDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  download: Download | null;
+  download: DownloadWithProgress | null;
 }
 
 export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInfoDialogProps) {
@@ -63,16 +62,12 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
   const queue = useQueueStore((s) => download ? s.queues.get(download.queue_id) : null);
   const updateDownload = useDownloadStore((s) => s.updateDownload);
   
-  // Track speed and ETA for active downloads
-  const [currentSpeed, setCurrentSpeed] = useState(0);
-  const [eta, setEta] = useState<number | null>(null);
-  const lastDownloadedRef = useRef(download?.downloaded || 0);
-  const lastTimeRef = useRef(Date.now());
-  
-  // Local speed limit state (in KB/s for UI, 0 = unlimited)
-  const [speedLimitKB, setSpeedLimitKB] = useState(
-    download?.speed_limit ? Math.round(download.speed_limit / 1024) : 0
-  );
+  // The value under the thumb while the slider is dragged (in KB/s, 0 = unlimited).
+  // Otherwise the slider follows the download, whose limit can change elsewhere.
+  const [draggedLimitKB, setDraggedLimitKB] = useState<number | null>(null);
+  const isDraggingLimitRef = useRef(false);
+  const speedLimitKB =
+    draggedLimitKB ?? (download?.speed_limit ? Math.round(download.speed_limit / 1024) : 0);
   
   // Destination editing state
   const [isEditingDestination, setIsEditingDestination] = useState(false);
@@ -136,50 +131,27 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
     }
   };
   
-  // Calculate speed and ETA for active downloads
-  useEffect(() => {
-    if (!download || download.status !== 'downloading') {
-      setCurrentSpeed(0);
-      setEta(null);
-      return;
-    }
-    
-    const interval = setInterval(() => {
-      const now = Date.now();
-      const timeDiff = (now - lastTimeRef.current) / 1000; // seconds
-      const bytesDiff = download.downloaded - lastDownloadedRef.current;
-      
-      if (timeDiff > 0) {
-        const speed = bytesDiff / timeDiff;
-        setCurrentSpeed(speed);
-        
-        // Calculate ETA
-        if (speed > 0 && download.size) {
-          const remaining = download.size - download.downloaded;
-          setEta(remaining / speed);
-        } else {
-          setEta(null);
-        }
-      }
-      
-      lastDownloadedRef.current = download.downloaded;
-      lastTimeRef.current = now;
-    }, 1000);
-    
-    return () => clearInterval(interval);
-  }, [download?.status, download?.downloaded, download?.size]);
-  
   // Update speed limit in backend - only on commit (when user releases slider)
   const handleSpeedLimitChange = (value: number[]) => {
-    // Just update local state for UI responsiveness
-    setSpeedLimitKB(value[0]);
+    // Just update local state for UI responsiveness. A change by keyboard is
+    // committed already, so there is nothing to preview.
+    if (isDraggingLimitRef.current) setDraggedLimitKB(value[0]);
+  };
+
+  // Every drag ends here, also one that is released where it started and so
+  // commits nothing.
+  const handleSpeedLimitDragEnd = () => {
+    isDraggingLimitRef.current = false;
+    setDraggedLimitKB(null);
   };
   
   // Called when user releases the slider
   const handleSpeedLimitCommit = async (value: number[]) => {
     const kbps = value[0];
+    setDraggedLimitKB(null);
     if (download) {
-      const bytesPerSecond = kbps === 0 ? null : kbps * 1024;
+      // 0 is "unlimited"; null would mean "use the queue's limit"
+      const bytesPerSecond = kbps * 1024;
       updateDownload(download.id, { speed_limit: bytesPerSecond });
       
       try {
@@ -189,6 +161,8 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
         });
       } catch (err) {
         console.error('Failed to update speed limit:', err);
+        updateDownload(download.id, { speed_limit: download.speed_limit });
+        toast.error(t('toasts.speedLimitFailed'));
       }
     }
   };
@@ -246,7 +220,7 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
     try {
       await navigator.clipboard.writeText(download.url);
       toast.success(t('toasts.urlCopied'));
-    } catch (err) {
+    } catch {
       toast.error(t('toasts.copyUrlFailed'));
     }
   };
@@ -356,14 +330,14 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
                     <Gauge className="h-3.5 w-3.5" />
                     {t('downloadInfo.speed')}
                   </p>
-                  <p className="font-medium text-blue-500">{formatSpeed(currentSpeed)}</p>
+                  <p className="font-medium text-blue-500">{formatSpeed(download.speed ?? 0)}</p>
                 </div>
                 <div className="space-y-1">
                   <p className="text-muted-foreground flex items-center gap-1">
                     <Timer className="h-3.5 w-3.5" />
                     {t('downloadInfo.timeRemaining')}
                   </p>
-                  <p className="font-medium">{formatEta(eta)}</p>
+                  <p className="font-medium">{formatEta(download.eta ?? null)}</p>
                 </div>
               </div>
             </div>
@@ -385,6 +359,8 @@ export function DownloadInfoDialog({ open, onOpenChange, download }: DownloadInf
                 value={[speedLimitKB]}
                 onValueChange={handleSpeedLimitChange}
                 onValueCommit={handleSpeedLimitCommit}
+                onPointerDown={() => { isDraggingLimitRef.current = true; }}
+                onLostPointerCapture={handleSpeedLimitDragEnd}
                 max={10240}
                 step={64}
                 className="w-full"

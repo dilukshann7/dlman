@@ -5,6 +5,44 @@ import type { WebMediaExtensionContext } from '../lib/web-media-context';
 import { awaitWebMediaInspection, isWebMediaUrl, sortWebMediaVariants, validateWebMediaSelection,
   webMediaSelection, webMediaSelectionForQuality, type WebMediaInspection, type WebMediaPreview, type WebMediaSelection } from '../../../../shared/web-media.mjs';
 
+interface InspectionOptions {
+  /** The address is known to be a file, so there is nothing to classify. */
+  confirmedFile?: boolean;
+  /** The address is complete, not being typed. */
+  immediate?: boolean;
+  /** Identity of the browser whose context is sent along. */
+  userAgent?: string;
+}
+
+/** Ordinary files, never pages, streams or media that a site may wrap in a page. */
+const FILE_EXTENSIONS = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso|img|exe|msi|msix|msixbundle|appx|apk|dmg|pkg|deb|rpm|appimage|pdf|docx?|xlsx?|pptx?|odt|ods|epub)$/i;
+
+export function isOrdinaryFileUrl(value: string): boolean {
+  try { return FILE_EXTENSIONS.test(new URL(value).pathname); } catch { return false; }
+}
+
+/** Whether the address could not be classified, as opposed to being a page or a video. */
+export function isClassificationFailure(error: string | undefined): boolean {
+  return /webpage inspection|cannot (reach|inspect) this webpage|webpage (response was interrupted|returned an invalid redirect|redirected too many times)|video inspections|invalid browser cookie/i.test(error || '');
+}
+
+const SLOT_PATIENCE = 60_000;
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Other inspections hold the few slots only for a while. */
+async function waitForSlot<T>(start: () => Promise<T>, isCurrent: () => boolean): Promise<T> {
+  const deadline = Date.now() + SLOT_PATIENCE;
+  for (;;) {
+    try {
+      return await start();
+    } catch (failure) {
+      if (!/inspections are already running/i.test(String(failure)) || Date.now() >= deadline || !isCurrent()) throw failure;
+      await wait(1000);
+      if (!isCurrent()) throw failure;
+    }
+  }
+}
+
 interface InspectionState {
   key: string;
   preview?: WebMediaPreview;
@@ -14,7 +52,8 @@ interface InspectionState {
   error?: string;
 }
 
-export function useWebMediaInspection(url: string, active: boolean, context?: WebMediaExtensionContext, initialSelection?: WebMediaSelection) {
+export function useWebMediaInspection(url: string, active: boolean, context?: WebMediaExtensionContext, initialSelection?: WebMediaSelection,
+  { confirmedFile = false, immediate = false, userAgent }: InspectionOptions = {}) {
   const enabled = active && isWebMediaUrl(url);
   const intakePageUrl = context?.expectVideo ? context.page_url || context.referrer || url : url;
   const capture = useWebMediaCapture(intakePageUrl, enabled);
@@ -25,28 +64,34 @@ export function useWebMediaInspection(url: string, active: boolean, context?: We
   const sourceId = capture.sourceId;
   const captureId = sourceId ? capture.capture?.id : undefined;
   const transferUrl = intakePageUrl;
-  const key = JSON.stringify([url, transferUrl, captureId, sourceId, active, attempt, context?.referrer, context?.cookies, context?.page_title, context?.expectVideo, context?.quality_hint, initialSelection]);
+  const isFile = !captureId && !context?.expectVideo && (confirmedFile || isOrdinaryFileUrl(url));
+  const key = JSON.stringify([url, transferUrl, captureId, sourceId, active, attempt, context?.referrer, context?.cookies, context?.page_title, context?.expectVideo, context?.quality_hint, initialSelection, isFile, userAgent]);
   const currentKey = useRef(key); currentKey.current = key;
 
   const inspect = useCallback(() => {
     const operation = generation.current;
+    const isCurrent = () => currentKey.current === key && operation === generation.current;
+    let polls = 0;
     return awaitWebMediaInspection(
-      () => invoke<WebMediaInspection>('inspect_web_media', {
+      () => waitForSlot(() => invoke<WebMediaInspection>('inspect_web_media', {
         url: transferUrl,
         ...(captureId ? { capture_id: captureId, source_id: sourceId }
           : context ? { ...(context.expectVideo ? { master_url: context.master_url } : {}),
-              referrer: context.referrer, cookies: context.cookies, page_title: context.page_title } : {}),
-      }),
+              referrer: context.referrer, cookies: context.cookies, page_title: context.page_title,
+              ...(userAgent ? { user_agent: userAgent } : {}) } : {}),
+      }), isCurrent),
       (id) => invoke<WebMediaInspection>('get_web_media_inspection', { id }),
-      { isCurrent: () => currentKey.current === key && operation === generation.current },
+      // A file is classified within one round trip; a video takes much longer.
+      { isCurrent, delay: () => wait(Math.min(1000, 150 * 2 ** polls++)) },
     );
-  }, [transferUrl, captureId, sourceId, context, key]);
+  }, [transferUrl, captureId, sourceId, context, userAgent, key]);
 
   useEffect(() => {
     const operation = ++generation.current;
     let cancelled = false;
     setState({ key });
     if (!enabled) { setLoading(false); return; }
+    if (isFile) { setState({ key, file: true }); setLoading(false); return; }
     setLoading(true);
     const timer = setTimeout(() => {
       void (async () => {
@@ -72,9 +117,9 @@ export function useWebMediaInspection(url: string, active: boolean, context?: We
           if (!cancelled && operation === generation.current) setLoading(false);
         }
       })();
-    }, 500);
+    }, immediate ? 0 : 500);
     return () => { cancelled = true; generation.current++; clearTimeout(timer); };
-  }, [key, enabled, inspect, context, captureId, initialSelection]);
+  }, [key, enabled, inspect, context, captureId, initialSelection, isFile, immediate]);
 
   const current = state.key === key ? state : { key };
   const choose = useCallback((id: string) => {

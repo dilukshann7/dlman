@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -44,10 +44,13 @@ import { useDownloadStore } from '@/stores/downloads';
 import { useCategoryStore } from '@/stores/categories';
 import { useBatchImportPrefsStore } from '@/stores/batch-import';
 
-import { getPendingClipboardUrls, getPendingDropUrls } from '@/lib/events';
+import { getPendingBatch, getPendingClipboardUrls, getPendingDropUrls } from '@/lib/events';
+import { handoffAdded, handoffRejected, takeHandoff, touchHandoff } from '@/lib/browser-handoff';
 import { parseUrls } from '@/lib/utils';
 import { expandUrlPatterns } from '@/lib/url-patterns';
-import { getCategoryDownloadPath, getDefaultBasePath } from '@/lib/download-path';
+import { requestSync } from '@/lib/backend-sync';
+import { getCategoryDownloadPath, getDefaultBasePath, rememberDownloadPath } from '@/lib/download-path';
+import { forEachLink } from '@/lib/link-probing';
 import { cn, formatBytes } from '@/lib/utils';
 import type { Download as DownloadType, LinkInfo } from '@/types';
 
@@ -100,7 +103,8 @@ function isHtmlItem(item: Item): boolean {
 
 export function BatchImportDialog() {
   const { t } = useTranslation();
-  const { showBatchImportDialog, setShowBatchImportDialog } = useUIStore();
+  const showBatchImportDialog = useUIStore((s) => s.showBatchImportDialog);
+  const setShowBatchImportDialog = useUIStore((s) => s.setShowBatchImportDialog);
   // Re-run intake when new links are routed in while the dialog is already open.
   const urlIntakeNonce = useUIStore((s) => s.urlIntakeNonce);
   const addDownload = useDownloadStore((s) => s.addDownload);
@@ -134,6 +138,8 @@ export function BatchImportDialog() {
 
   const pathCustomizedRef = useRef(false);
   const probeSeqRef = useRef(0);
+  // Cookies and page the browser sent along, each only for its own link
+  const browserBatchRef = useRef<ReturnType<typeof getPendingBatch>>(undefined);
 
   const [createQueueOpen, setCreateQueueOpen] = useState(false);
   const [createCategoryOpen, setCreateCategoryOpen] = useState(false);
@@ -170,10 +176,7 @@ export function BatchImportDialog() {
 
     const seq = (probeSeqRef.current += 1);
 
-    for (let i = 0; i < urlsToProbe.length; i += 1) {
-      if (probeSeqRef.current !== seq) return;
-
-      const url = urlsToProbe[i];
+    await forEachLink(urlsToProbe, async (url) => {
       try {
         const res = await invoke<LinkInfo[]>('probe_links', { urls: [url] });
         const info = res?.[0] ?? null;
@@ -219,7 +222,7 @@ export function BatchImportDialog() {
           return next;
         });
       }
-    }
+    }, () => probeSeqRef.current !== seq);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // Stable function; t() only used for a rare error-fallback string
 
@@ -264,6 +267,7 @@ export function BatchImportDialog() {
     const clipboardUrls = getPendingClipboardUrls();
     const dropUrls = getPendingDropUrls();
     const pending = clipboardUrls.length > 0 ? clipboardUrls : dropUrls;
+    browserBatchRef.current = getPendingBatch();
 
     // Use selected queue if viewing a queue, otherwise use Main queue
     setQueueId(selectedQueueId ?? DEFAULT_QUEUE_ID);
@@ -515,27 +519,49 @@ export function BatchImportDialog() {
 
       if (isTauri()) {
         // Use batch command to add all downloads at once
-        const batchRequests = selected.map((it) => ({
-          url: it.url,
-          probed_info: it.info ? {
-            filename: it.info.filename || undefined,
-            size: it.info.size ?? undefined,
-            final_url: it.info.final_url || undefined,
-          } : undefined,
-        }));
+        const batch = browserBatchRef.current;
+        const batchRequests = selected.map((it) => {
+          const link = batch?.links.find(({ url }) => url.trim() === it.url);
+          return {
+            url: it.url,
+            probed_info: it.info ? {
+              filename: it.info.filename || undefined,
+              size: it.info.size ?? undefined,
+              final_url: it.info.final_url || undefined,
+            } : undefined,
+            ...(link ? {
+              cookies: link.cookies ?? undefined,
+              source_page_url: link.referrer ?? undefined,
+              user_agent: batch?.userAgent,
+            } : {}),
+          };
+        });
 
+        const handoffId = takeHandoff();
         const downloads = await invoke<DownloadType[]>('add_downloads_batch', {
           downloads: batchRequests,
           destination,
           queue_id: queueId,
           category_id: categoryId || undefined,
           start_immediately: startImmediately,
+        }).catch((err) => {
+          if (handoffId) handoffRejected(handoffId);
+          throw err;
         });
-
-        // Add all downloads to the store at once
-        for (const download of downloads) {
-          addDownload(download);
+        if (handoffId) {
+          // The browser holds no copy of these files, so it need not wait for data.
+          if (downloads.length > 0) handoffAdded(handoffId, downloads[0].id, true);
+          else handoffRejected(handoffId);
         }
+
+        // The backend announces each download with an event. The returned copies
+        // were made before it started them, so they must not replace those rows.
+        const { downloads: listed } = useDownloadStore.getState();
+        if (downloads.some((download) => !listed.has(download.id))) requestSync();
+
+        const failed = selected.length - downloads.length;
+        if (failed > 0) toast.error(t('toasts.addLinksFailedN', { n: failed }));
+        if (downloads.length === 0) return;
 
         if (startImmediately) {
           toast.success(t('toasts.addedAndStarted', { n: downloads.length }));
@@ -574,6 +600,7 @@ export function BatchImportDialog() {
         navigateToDownloads();
       }
 
+      if (pathCustomizedRef.current) void rememberDownloadPath(destination);
       handleClose();
     } catch (err) {
       console.error('Failed to add batch downloads:', err);
@@ -586,7 +613,11 @@ export function BatchImportDialog() {
   return (
     <>
       <Dialog open={showBatchImportDialog} onOpenChange={(open) => (!open ? handleClose() : undefined)}>
-        <DialogContent className="w-[80vw] max-w-none h-[80vh] max-h-[80vh] flex flex-col">
+        <DialogContent
+          className="w-[80vw] max-w-none h-[80vh] max-h-[80vh] flex flex-col"
+          onPointerDownCapture={touchHandoff}
+          onKeyDownCapture={touchHandoff}
+        >
           <DialogHeader className="shrink-0">
             <DialogTitle className="flex items-center gap-2">
               <ListPlus className="h-5 w-5" />

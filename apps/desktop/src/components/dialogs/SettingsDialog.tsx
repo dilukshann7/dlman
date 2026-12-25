@@ -1,4 +1,5 @@
-import { useState, useCallback, useEffect } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { open as openUrl } from '@tauri-apps/plugin-shell';
 import {
@@ -65,7 +66,8 @@ import { CategoryDialog } from './CategoryDialog';
 import { MediaToolsPanel } from '@/components/settings/MediaToolsPanel';
 import type { Settings as SettingsType, Theme, ProxySettings, SiteCredential } from '@/types';
 import { useTranslation } from 'react-i18next';
-import { toast } from 'sonner';
+import { adoptCategoryPaths, adoptChangedFields } from '@/lib/settings-form';
+import { toast } from '@/lib/toast';
 import { LOCALES } from '@/i18n/config';
 import { FONTS } from '@/i18n/fonts';
 
@@ -87,7 +89,10 @@ const tabs: { id: SettingsTab; icon: React.ReactNode }[] = [
 ];
 
 export function SettingsDialog() {
-  const { showSettingsDialog, setShowSettingsDialog, consoleLogLimits, setConsoleLogLimits } = useUIStore();
+  const showSettingsDialog = useUIStore((s) => s.showSettingsDialog);
+  const setShowSettingsDialog = useUIStore((s) => s.setShowSettingsDialog);
+  const consoleLogLimits = useUIStore((s) => s.consoleLogLimits);
+  const setConsoleLogLimits = useUIStore((s) => s.setConsoleLogLimits);
   const { settings, updateSettings, setTheme } = useSettingsStore();
   const { t } = useTranslation();
   const { categories, updateCategory, removeCategory } = useCategoryStore();
@@ -116,21 +121,41 @@ export function SettingsDialog() {
   });
   const [showPasswords, setShowPasswords] = useState<Set<string>>(new Set());
 
-  // Sync local settings when dialog opens or settings change
+  // The stored values the form was last aligned with; null while the dialog is closed
+  const formBaseRef = useRef<{ settings: SettingsType; categories: Map<string, Category> } | null>(null);
+
+  // Fill the form when the dialog opens. Later changes of the stored values (a theme
+  // applied at once, a new category) must not discard what the user has not saved yet.
   useEffect(() => {
-    if (showSettingsDialog) {
-      setLocalSettings(settings);
-      // Initialize category paths from categories store
-      const paths = new Map<string, string>();
-      categories.forEach((cat, id) => {
-        paths.set(id, cat.customPath || '');
-      });
-      setCategoryPaths(paths);
-      setHasChanges(false);
-      // Load credentials when dialog opens
-      loadCredentials();
+    if (!showSettingsDialog) {
+      formBaseRef.current = null;
+      return;
     }
+    const base = formBaseRef.current;
+    formBaseRef.current = { settings, categories };
+    if (base) {
+      setLocalSettings((form) => adoptChangedFields(form, base.settings, settings));
+      setCategoryPaths((paths) => adoptCategoryPaths(paths, base.categories, categories));
+      return;
+    }
+    setLocalSettings(settings);
+    setCategoryPaths(adoptCategoryPaths(new Map(), new Map(), categories));
+    setHasChanges(false);
+    // Load credentials when dialog opens
+    loadCredentials();
   }, [showSettingsDialog, settings, categories, loadCredentials]);
+
+  // Another program may have taken the port since DLMan started. Without this,
+  // the browser extension would just not connect.
+  const [integrationError, setIntegrationError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!showSettingsDialog || activeTab !== 'extensions') return;
+    let current = true;
+    invoke<{ running: boolean; port: number; error: string | null }>('get_browser_server_status')
+      .then((status) => { if (current) setIntegrationError(status.error); })
+      .catch(() => { if (current) setIntegrationError(null); });
+    return () => { current = false; };
+  }, [showSettingsDialog, activeTab, settings.browser_integration_port]);
 
   // Credential form helpers
   const resetCredentialForm = useCallback(() => {
@@ -546,10 +571,8 @@ export function SettingsDialog() {
                   {(['light', 'dark', 'system'] as Theme[]).map((theme) => (
                     <button
                       key={theme}
-                      onClick={() => {
-                        handleChange('theme', theme);
-                        setTheme(theme);
-                      }}
+                      // Applied at once; the form takes the stored value over
+                      onClick={() => setTheme(theme)}
                       className={`flex flex-col items-center gap-2 rounded-lg border-2 p-4 transition-colors ${
                         localSettings.theme === theme
                           ? 'border-primary bg-primary/5'
@@ -586,7 +609,6 @@ export function SettingsDialog() {
                   <Select
                     value={localSettings.language || 'en'}
                     onValueChange={(code) => {
-                      handleChange('language', code);
                       void updateSettings({ language: code }).catch((error) => toast.error(String(error))); // apply immediately
                     }}
                   >
@@ -614,7 +636,6 @@ export function SettingsDialog() {
                     value={localSettings.font ?? FONT_AUTO}
                     onValueChange={(value) => {
                       const font = value === FONT_AUTO ? null : value;
-                      handleChange('font', font);
                       void updateSettings({ font }).catch((error) => toast.error(String(error))); // apply immediately
                     }}
                   >
@@ -1059,6 +1080,11 @@ export function SettingsDialog() {
                   <p className="text-xs text-muted-foreground">
                     {t('settings.integrationPortHint')}
                   </p>
+                  {integrationError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {t('settings.integrationPortError', { error: integrationError })}
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

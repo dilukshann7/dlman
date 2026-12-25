@@ -1,7 +1,7 @@
-import { useState, useCallback, useEffect } from "react";
+import { memo, useState, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
-import { toast } from "sonner";
+import { toast } from "@/lib/toast";
 import { useTranslation } from "react-i18next";
 import {
   FileIcon,
@@ -53,12 +53,13 @@ import {
 import { DeleteConfirmDialog } from "@/components/dialogs/DeleteConfirmDialog";
 import { useDownloadRefresh } from "@/stores/download-refresh";
 import { canRefreshDownload } from "../../../../../shared/download-refresh.mjs";
+import { cancelDownload, deleteDownloadWithToast, moveDownloadsToQueue } from "@/lib/download-actions";
 import { useDownloadStore } from "@/stores/downloads";
 import { useQueueStore, useQueuesArray } from "@/stores/queues";
 import { useCategoryStore } from "@/stores/categories";
 import { getCategoryIcon } from "@/lib/categoryIcons";
 import { formatBytes, formatSpeed, formatDuration } from "@/lib/utils";
-import { cn } from "@/lib/utils";
+import { cn, isFromOutside } from "@/lib/utils";
 import { DownloadInfoDialog } from "@/components/dialogs/DownloadInfoDialog";
 import { useFileDrag, canDragDownload } from "@/hooks/useFileDrag";
 import type { Download, DownloadStatus } from "@/types";
@@ -71,17 +72,20 @@ interface DownloadItemProps {
   isFocused?: boolean;
 }
 
-export function DownloadItem({ download, isFocused = false }: DownloadItemProps) {
+// Memoised: only the rows whose download changed render again.
+export const DownloadItem = memo(function DownloadItem({ download, isFocused = false }: DownloadItemProps) {
   const { t } = useTranslation();
-  const { selectedIds, toggleSelected, removeDownload, updateStatus, updateDownload, moveToQueue, setFocusedId } = useDownloadStore();
-  const orderedSegments = [...download.segments].sort((a, b) => a.start - b.start);
-  const isSelected = selectedIds.has(download.id);
-  const isSelectionMode = selectedIds.size > 0; // Selection mode is active when any items are selected
+  const { toggleSelected, updateStatus, updateDownload, setFocusedId } = useDownloadStore.getState();
+  const isSelected = useDownloadStore((s) => s.selectedIds.has(download.id));
+  const isSelectionMode = useDownloadStore((s) => s.selectedIds.size > 0); // Selection mode is active when any items are selected
   const queue = useQueueStore((s) => s.queues.get(download.queue_id));
   const queues = useQueuesArray();
   const category = useCategoryStore((s) => download.category_id ? s.categories.get(download.category_id) : null);
   const [showInfoDialog, setShowInfoDialog] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const orderedSegments = isExpanded
+    ? [...download.segments].sort((a, b) => a.start - b.start)
+    : [];
   const [showRemoveDialog, setShowRemoveDialog] = useState(false);
   const [speedLimitInput, setSpeedLimitInput] = useState<string>(
     download.speed_limit ? Math.round(download.speed_limit / 1024).toString() : ""
@@ -166,25 +170,22 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
       } catch (err) {
         console.error("Failed to resume download:", err);
         // Revert on failure
-        updateStatus(download.id, "paused", null);
+        updateStatus(download.id, download.status, download.error);
         toast.error(t('toasts.resumeFailed'));
       }
     }
-  }, [download.id, updateStatus, t]);
+  }, [download.id, download.status, download.error, updateStatus, t]);
 
   const handleCancel = useCallback(async (e?: React.MouseEvent) => {
     e?.stopPropagation();
-    if (isTauri()) {
-      try {
-        await invoke("cancel_download", { id: download.id });
-        toast.success(t('toasts.downloadCancelled'));
-      } catch (err) {
-        console.error("Failed to cancel download:", err);
-        toast.error(t('toasts.cancelFailed'));
-      }
+    try {
+      await cancelDownload(download.id);
+      toast.success(t('toasts.downloadCancelled'));
+    } catch (err) {
+      console.error("Failed to cancel download:", err);
+      toast.error(t('toasts.cancelFailed'));
     }
-    updateStatus(download.id, "cancelled", null);
-  }, [download.id, updateStatus, t]);
+  }, [download.id, t]);
 
   const handleRemove = useCallback(async (e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -197,7 +198,7 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
     try {
       await navigator.clipboard.writeText(download.url);
       toast.success(t('toasts.urlCopied'));
-    } catch (err) {
+    } catch {
       toast.error(t('toasts.copyUrlFailed'));
     }
   }, [download.url, t]);
@@ -255,12 +256,11 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
       updateStatus(download.id, "pending", null);
       toast.info(t('toasts.queuedForRetry'));
     }
-  }, [download.url, download.destination, download.queue_id, download.id, updateStatus, t]);
+  }, [download.id, updateStatus, t]);
 
   const handleMoveToQueue = useCallback((newQueueId: string) => {
-    moveToQueue([download.id], newQueueId);
-    toast.success(t('toasts.movedToQueue'));
-  }, [download.id, moveToQueue, t]);
+    void moveDownloadsToQueue([download.id], newQueueId);
+  }, [download.id]);
 
   const handleSpeedLimitChange = useCallback(async (newLimit: number | null) => {
     // Convert KB/s to bytes/s, 0 means unlimited
@@ -280,9 +280,11 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
                      limitBytes ? t('toasts.speedLimitSet', { n: newLimit }) : t('toasts.usingQueueSpeedLimit'));
       } catch (err) {
         console.error("Failed to update speed limit:", err);
+        updateDownload(download.id, { speed_limit: download.speed_limit });
+        toast.error(t('toasts.speedLimitFailed'));
       }
     }
-  }, [download.id, updateDownload, t]);
+  }, [download.id, download.speed_limit, updateDownload, t]);
 
   const handleToggleExpand = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -521,6 +523,8 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
             <div
               className="flex items-center gap-3 p-3 cursor-pointer"
               onClick={(e) => {
+                // A click in the row's menu is not a click on the row
+                if (isFromOutside(e)) return;
                 // Don't toggle expand if clicking on checkbox or buttons
                 const target = e.target as HTMLElement;
                 const isCheckbox = target.closest('.checkbox') || target.closest('[role="checkbox"]');
@@ -647,12 +651,12 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
                   </span>
 
                   {/* Speed (for active downloads) */}
-                  {download.status === "downloading" && download.speed && (
+                  {download.status === "downloading" && download.speed != null && (
                     <span className="text-primary">{formatSpeed(download.speed)}</span>
                   )}
 
                   {/* ETA */}
-                  {download.status === "downloading" && download.eta && (
+                  {download.status === "downloading" && download.eta != null && download.eta > 0 && (
                     <span>{t('downloadItem.remaining', { time: formatDuration(download.eta) })}</span>
                   )}
 
@@ -878,32 +882,14 @@ export function DownloadItem({ download, isFocused = false }: DownloadItemProps)
         open={showRemoveDialog}
         onOpenChange={setShowRemoveDialog}
         download={download}
-        onConfirm={async (deleteFile) => {
+        onConfirm={(deleteFile) => {
           setShowRemoveDialog(false);
-          
-          // Remove from store first
-          removeDownload(download.id);
-          
-          if (isTauri()) {
-            try {
-              await invoke("delete_download", { id: download.id, delete_file: deleteFile });
-              if (deleteFile) {
-                toast.success(t('toasts.downloadRemovedWithFile'));
-              } else {
-                toast.success(t('toasts.downloadRemoved'));
-              }
-            } catch (err) {
-              console.error("Failed to delete download:", err);
-              toast.error(t('toasts.removeFailed'));
-            }
-          } else {
-            toast.success(t('toasts.downloadRemoved'));
-          }
+          void deleteDownloadWithToast(download.id, deleteFile);
         }}
       />
     </>
   );
-}
+});
 
 function StatusIcon({ status }: { status: DownloadStatus }) {
   switch (status) {

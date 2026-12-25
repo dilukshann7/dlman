@@ -44,7 +44,8 @@ import {
 import { Separator } from '@/components/ui/separator';
 import { TimePicker } from '@/components/ui/time-picker';
 import { useUIStore } from '@/stores/ui';
-import { useQueueStore } from '@/stores/queues';
+import { deleteQueue } from '@/lib/download-actions';
+import { useQueueStore, DEFAULT_QUEUE_ID } from '@/stores/queues';
 import type { Queue, QueueOptions, Schedule, PostAction } from '@/types';
 
 // Predefined colors for queue
@@ -89,7 +90,7 @@ interface QueueDialogProps {
 
 export function QueueDialog({ open, onOpenChange, editQueue }: QueueDialogProps) {
   const { t } = useTranslation();
-  const { addQueue, updateQueue, removeQueue } = useQueueStore();
+  const { addQueue, updateQueue } = useQueueStore.getState();
 
   // Literal t() keys so i18next-parser can extract these config-array labels.
   const DAY_LABELS: Record<string, string> = {
@@ -233,16 +234,8 @@ export function QueueDialog({ open, onOpenChange, editQueue }: QueueDialogProps)
   }, [name, color, icon, maxConcurrent, speedLimit, scheduleEnabled, startTime, stopTime, scheduleDays, postActionType, postActionCommand, isEditing, editQueue, addQueue, updateQueue, onOpenChange, t]);
 
   const handleDelete = useCallback(async () => {
-    if (!editQueue) return;
-
-    try {
-      await invoke('delete_queue', { id: editQueue.id });
-    } catch (err) {
-      console.error('Backend delete failed:', err);
-    }
-    removeQueue(editQueue.id);
-    onOpenChange(false);
-  }, [editQueue, removeQueue, onOpenChange]);
+    if (editQueue && await deleteQueue(editQueue.id)) onOpenChange(false);
+  }, [editQueue, onOpenChange]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -498,7 +491,7 @@ export function QueueDialog({ open, onOpenChange, editQueue }: QueueDialogProps)
         </div>
 
         <DialogFooter className="flex justify-between">
-          {isEditing && (
+          {isEditing && editQueue?.id !== DEFAULT_QUEUE_ID && (
             <Button variant="destructive" onClick={handleDelete}>
               <Trash2 className="h-4 w-4 mr-2" />
               {t('common.delete')}
@@ -521,7 +514,8 @@ export function QueueDialog({ open, onOpenChange, editQueue }: QueueDialogProps)
 
 // Wrapper component that uses the UI store
 export function QueueManagerDialog() {
-  const { showQueueManagerDialog, setShowQueueManagerDialog } = useUIStore();
+  const showQueueManagerDialog = useUIStore((s) => s.showQueueManagerDialog);
+  const setShowQueueManagerDialog = useUIStore((s) => s.setShowQueueManagerDialog);
 
   return (
     <QueueDialog 

@@ -17,11 +17,13 @@ test('segment progress finds a stable ID after ranges are reordered and split', 
   ];
   useDownloadStore.setState({ downloads: new Map([['job', { id: 'job', segments }]]) });
   useDownloadStore.getState().updateSegmentProgress('job', 8, 25);
+  useDownloadStore.getState().flushProgress();
   const updated = useDownloadStore.getState().downloads.get('job').segments;
   assert.equal(updated[1].downloaded, 25);
   assert.equal(updated[2].downloaded, 10);
   assert.equal(segments[1].downloaded, 0);
   useDownloadStore.getState().updateSegmentProgress('job', 99, 20);
+  useDownloadStore.getState().flushProgress();
   assert.equal(useDownloadStore.getState().downloads.get('job').segments.length, 3);
 });
 
@@ -30,6 +32,7 @@ test('reordered segment updates clamp progress and mark exact completion', () =>
     { index: 6, start: 50, end: 99, downloaded: 0, complete: false },
   ] }]]) });
   useDownloadStore.getState().updateSegmentProgress('job', 6, 100);
+  useDownloadStore.getState().flushProgress();
   const segment = useDownloadStore.getState().downloads.get('job').segments[0];
   assert.equal(segment.downloaded, 50);
   assert.equal(segment.complete, true);

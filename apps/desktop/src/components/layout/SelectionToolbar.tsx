@@ -1,7 +1,8 @@
 import { useCallback } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { motion, AnimatePresence } from 'framer-motion';
 import { invoke } from '@tauri-apps/api/core';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
 import {
   Play,
@@ -21,8 +22,10 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useDownloadStore, useFilteredDownloads } from '@/stores/downloads';
-import { useQueuesArray } from '@/stores/queues';
+import { cancelDownload, moveDownloadsToQueue, resumeDownloads } from '@/lib/download-actions';
+import { useCategoryStore } from '@/stores/categories';
+import { useDownloadStore, selectVisibleDownloads } from '@/stores/downloads';
+import { useQueueStore, useQueuesArray } from '@/stores/queues';
 import { useUIStore } from '@/stores/ui';
 import { cn } from '@/lib/utils';
 
@@ -35,33 +38,34 @@ interface SelectionToolbarProps {
 
 export function SelectionToolbar({ className }: SelectionToolbarProps) {
   const { t } = useTranslation();
-  const { selectedIds, downloads, clearSelection, selectAll, updateStatus, moveToQueue } = useDownloadStore();
-  const filteredDownloads = useFilteredDownloads();
+  const { clearSelection, selectAll, updateStatus } = useDownloadStore.getState();
   const queues = useQueuesArray();
-  const { setShowBulkDeleteDialog } = useUIStore();
+  const setShowBulkDeleteDialog = useUIStore((s) => s.setShowBulkDeleteDialog);
 
-  const selectedCount = selectedIds.size;
+  const selectedCount = useDownloadStore((s) => s.selectedIds.size);
   const hasSelection = selectedCount > 0;
 
-  // Get selected downloads
-  const selectedDownloads = Array.from(selectedIds)
-    .map(id => downloads.get(id))
-    .filter((d): d is NonNullable<typeof d> => Boolean(d));
-
   // Check what actions are applicable
-  const hasActive = selectedDownloads.some(d => d?.status === 'downloading');
-  const hasPaused = selectedDownloads.some(d => d?.status === 'paused');
-  const hasFailed = selectedDownloads.some(d => d?.status === 'failed');
-  const hasPending = selectedDownloads.some(d => d?.status === 'pending' || d?.status === 'queued');
+  const { hasActive, hasPaused, hasFailed, hasPending } = useDownloadStore(
+    useShallow((s) => {
+      const statuses = new Set(Array.from(s.selectedIds, (id) => s.downloads.get(id)?.status));
+      return {
+        hasActive: statuses.has('downloading'),
+        hasPaused: statuses.has('paused'),
+        hasFailed: statuses.has('failed'),
+        hasPending: statuses.has('pending') || statuses.has('queued'),
+      };
+    })
+  );
   const canPause = hasActive || hasPending;
   const canResume = hasPaused || hasFailed;
 
   const handlePauseSelected = useCallback(async () => {
-    const ids = Array.from(selectedIds);
     let successCount = 0;
+    let failedCount = 0;
     
-    for (const id of ids) {
-      const download = downloads.get(id);
+    for (const id of useDownloadStore.getState().selectedIds) {
+      const download = useDownloadStore.getState().downloads.get(id);
       if (download && (download.status === 'downloading' || download.status === 'pending' || download.status === 'queued')) {
         // Update local state immediately
         updateStatus(id, 'paused', null);
@@ -72,8 +76,9 @@ export function SelectionToolbar({ className }: SelectionToolbarProps) {
             successCount++;
           } catch (err) {
             console.error(`Failed to pause download ${id}:`, err);
+            failedCount++;
             // Revert on failure
-            updateStatus(id, download.status, null);
+            updateStatus(id, download.status, download.error);
           }
         } else {
           successCount++;
@@ -84,57 +89,34 @@ export function SelectionToolbar({ className }: SelectionToolbarProps) {
     if (successCount > 0) {
       toast.success(t('toasts.pausedN', { n: successCount }));
     }
-  }, [selectedIds, downloads, updateStatus, t]);
+    if (failedCount > 0) {
+      toast.error(t('toasts.pauseFailedN', { n: failedCount }));
+    }
+  }, [updateStatus, t]);
 
-  const handleResumeSelected = useCallback(async () => {
-    const ids = Array.from(selectedIds);
-    let successCount = 0;
-    
-    for (const id of ids) {
-      const download = downloads.get(id);
-      if (download && (download.status === 'paused' || download.status === 'failed')) {
-        // Update local state immediately
-        updateStatus(id, 'downloading', null);
-        
-        if (isTauri()) {
-          try {
-            await invoke('resume_download', { id });
-            successCount++;
-          } catch (err) {
-            console.error(`Failed to resume download ${id}:`, err);
-            // Revert on failure
-            updateStatus(id, download.status, null);
-          }
-        } else {
-          successCount++;
-        }
-      }
-    }
-    
-    if (successCount > 0) {
-      toast.success(t('toasts.resumedN', { n: successCount }));
-    }
-  }, [selectedIds, downloads, updateStatus, t]);
+  const handleResumeSelected = useCallback(() => {
+    const { selectedIds, downloads } = useDownloadStore.getState();
+    void resumeDownloads(
+      Array.from(selectedIds).filter((id) => {
+        const status = downloads.get(id)?.status;
+        return status === 'paused' || status === 'failed';
+      })
+    );
+  }, []);
 
   const handleStopSelected = useCallback(async () => {
-    const ids = Array.from(selectedIds);
     let successCount = 0;
+    let failedCount = 0;
     
-    for (const id of ids) {
-      const download = downloads.get(id);
-      if (download && (download.status === 'downloading' || download.status === 'paused')) {
-        // Update local state immediately
-        updateStatus(id, 'cancelled', null);
-        
-        if (isTauri()) {
-          try {
-            await invoke('cancel_download', { id });
-            successCount++;
-          } catch (err) {
-            console.error(`Failed to cancel download ${id}:`, err);
-          }
-        } else {
+    for (const id of useDownloadStore.getState().selectedIds) {
+      const status = useDownloadStore.getState().downloads.get(id)?.status;
+      if (status === 'downloading' || status === 'paused') {
+        try {
+          await cancelDownload(id);
           successCount++;
+        } catch (err) {
+          console.error(`Failed to cancel download ${id}:`, err);
+          failedCount++;
         }
       }
     }
@@ -142,22 +124,27 @@ export function SelectionToolbar({ className }: SelectionToolbarProps) {
     if (successCount > 0) {
       toast.success(t('toasts.stoppedN', { n: successCount }));
     }
-  }, [selectedIds, downloads, updateStatus, t]);
+    if (failedCount > 0) {
+      toast.error(t('toasts.stopFailedN', { n: failedCount }));
+    }
+  }, [t]);
 
   const handleDeleteSelected = useCallback(() => {
     setShowBulkDeleteDialog(true);
   }, [setShowBulkDeleteDialog]);
 
   const handleMoveToQueue = useCallback((newQueueId: string) => {
-    const ids = Array.from(selectedIds);
-    moveToQueue(ids, newQueueId);
-    toast.success(t('toasts.movedToQueueN', { n: ids.length }));
-  }, [selectedIds, moveToQueue, t]);
+    void moveDownloadsToQueue(Array.from(useDownloadStore.getState().selectedIds), newQueueId);
+  }, []);
 
   const handleSelectAll = () => {
     // Select only the currently filtered/visible downloads
-    const filteredIds = filteredDownloads.map(d => d.id);
-    selectAll(filteredIds);
+    const visible = selectVisibleDownloads(
+      useDownloadStore.getState(),
+      useQueueStore.getState().selectedQueueId,
+      useCategoryStore.getState().selectedCategoryId
+    );
+    selectAll(visible.map(d => d.id));
   };
 
   return (

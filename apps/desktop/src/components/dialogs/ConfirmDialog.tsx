@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertDialog,
@@ -14,7 +14,10 @@ import { useUIStore } from '@/stores/ui';
 
 export function ConfirmDialog() {
   const { t } = useTranslation();
-  const { confirmDialogOpen, confirmDialogConfig, closeConfirmDialog } = useUIStore();
+  const confirmDialogOpen = useUIStore((s) => s.confirmDialogOpen);
+  const confirmDialogConfig = useUIStore((s) => s.confirmDialogConfig);
+  const closeConfirmDialog = useUIStore((s) => s.closeConfirmDialog);
+  const actionRef = useRef<HTMLButtonElement>(null);
 
   const handleConfirm = useCallback(async () => {
     if (!confirmDialogConfig) return;
@@ -27,26 +30,19 @@ export function ConfirmDialog() {
     confirmDialogConfig?.onCancel?.();
   }, [confirmDialogConfig, closeConfirmDialog]);
 
-  // Handle Enter key to confirm
-  useEffect(() => {
-    if (!confirmDialogOpen) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        handleConfirm();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [confirmDialogOpen, handleConfirm]);
-
   if (!confirmDialogConfig) return null;
 
   return (
     <AlertDialog open={confirmDialogOpen} onOpenChange={(open: boolean) => !open && handleCancel()}>
-      <AlertDialogContent>
+      <AlertDialogContent
+        onOpenAutoFocus={(e) => {
+          // Enter presses the focused button. A destructive action keeps the
+          // default focus on Cancel, so it is never confirmed by accident.
+          if (confirmDialogConfig.variant === 'destructive') return;
+          e.preventDefault();
+          actionRef.current?.focus();
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{confirmDialogConfig.title}</AlertDialogTitle>
           <AlertDialogDescription>
@@ -58,7 +54,12 @@ export function ConfirmDialog() {
             {confirmDialogConfig.cancelLabel || t('common.cancel')}
           </AlertDialogCancel>
           <AlertDialogAction
+            ref={actionRef}
             onClick={handleConfirm}
+            onKeyDown={(e) => {
+              // Enter still held from the menu item that opened the dialog
+              if (e.repeat) e.preventDefault();
+            }}
             className={
               confirmDialogConfig.variant === 'destructive'
                 ? 'bg-destructive text-destructive-foreground hover:bg-destructive/90'

@@ -77,12 +77,26 @@ export const useQueueStore = create<QueueState>()(
       setSelectedQueue: (id) => set({ selectedQueueId: id }),
 
       setQueues: (queueList) =>
-        set(() => {
+        set((state) => {
           const queues = new Map<string, Queue>();
-          for (const queue of queueList) {
-            queues.set(queue.id, queue);
+          // The default queue always exists and comes first; the backend
+          // returns the others in no particular order.
+          const defaultQueue =
+            queueList.find((queue) => queue.id === DEFAULT_QUEUE_ID) ??
+            state.queues.get(DEFAULT_QUEUE_ID);
+          if (defaultQueue) queues.set(DEFAULT_QUEUE_ID, defaultQueue);
+          const byAge = [...queueList].sort(
+            (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+          );
+          for (const queue of byAge) {
+            if (queue.id !== DEFAULT_QUEUE_ID) queues.set(queue.id, queue);
           }
-          return { queues };
+          const { selectedQueueId } = state;
+          return {
+            queues,
+            selectedQueueId:
+              selectedQueueId !== null && queues.has(selectedQueueId) ? selectedQueueId : null,
+          };
         }),
     }),
     {

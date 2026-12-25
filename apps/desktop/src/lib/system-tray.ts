@@ -13,6 +13,9 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { exit } from '@tauri-apps/plugin-process';
 import { useUIStore } from '@/stores/ui';
 import { useQueueStore, selectQueuesArray } from '@/stores/queues';
+import { useSettingsStore } from '@/stores/settings';
+import { exportDownloads, importDownloads } from '@/lib/data-transfer';
+import { startQueue } from '@/lib/download-actions';
 import { getAppVersion } from '@/lib/version';
 import i18n from '@/i18n';
 
@@ -21,8 +24,12 @@ let trayInitialized = false;
 let trayIcon: TrayIcon | null = null;
 let trayInitialization: Promise<void> | null = null;
 
-// Track if the i18n language listener has been wired (avoid stacking on reload)
-let menuI18nSubscribed = false;
+// Track if the listeners that rebuild the menus are wired (avoid stacking on reload)
+let menuListenersWired = false;
+
+// The running or last build of the app menu, and whether another one is waiting
+let appMenuBuild: Promise<void> = Promise.resolve();
+let appMenuRequested = false;
 
 // Unique ID for the tray icon - used to detect existing icons after reload
 const TRAY_ID = 'dlman-tray';
@@ -120,9 +127,22 @@ export async function initSystemTray(): Promise<void> {
 }
 
 /**
- * Initialize the native application menu
+ * Initialize the native application menu, or rebuild it after a change.
+ *
+ * Builds run one after another, so an older build never replaces a newer menu.
  */
-export async function initAppMenu(): Promise<void> {
+export function initAppMenu(): Promise<void> {
+  if (!appMenuRequested) {
+    appMenuRequested = true;
+    appMenuBuild = appMenuBuild.then(() => {
+      appMenuRequested = false;
+      return buildAppMenu();
+    });
+  }
+  return appMenuBuild;
+}
+
+async function buildAppMenu(): Promise<void> {
   try {
     const { current: version } = await getAppVersion();
     
@@ -185,19 +205,13 @@ export async function initAppMenu(): Promise<void> {
           id: 'export-downloads',
           text: i18n.t('appMenu.exportDownloads'),
           accelerator: 'CmdOrCtrl+E',
-          action: () => {
-            // TODO: Implement export
-            console.log('Export downloads');
-          },
+          action: () => void exportDownloads(),
         }),
         await MenuItem.new({
           id: 'import-downloads',
           text: i18n.t('appMenu.importDownloads'),
           accelerator: 'CmdOrCtrl+I',
-          action: () => {
-            // TODO: Implement import
-            console.log('Import downloads');
-          },
+          action: () => void importDownloads(),
         }),
         await PredefinedMenuItem.new({ item: 'Separator' }),
         await PredefinedMenuItem.new({ item: 'CloseWindow' }),
@@ -311,11 +325,17 @@ export async function initAppMenu(): Promise<void> {
   }
 }
 
+/** What the Queues submenu shows, to notice when it is out of date. */
+let builtQueueNames = '';
+const queueNames = () =>
+  JSON.stringify(selectQueuesArray(useQueueStore.getState()).map((q) => [q.id, q.name]));
+
 /**
  * Create the Queues submenu with dynamic queue items
  */
 async function createQueuesSubmenu(): Promise<Submenu> {
   const queues = selectQueuesArray(useQueueStore.getState());
+  builtQueueNames = queueNames();
   
   const queueItems: (MenuItem | PredefinedMenuItem)[] = [
     await MenuItem.new({
@@ -334,10 +354,7 @@ async function createQueuesSubmenu(): Promise<Submenu> {
       await MenuItem.new({
         id: `queue-${queue.id}`,
         text: i18n.t('appMenu.startQueue', { name: queue.name }),
-        action: () => {
-          // TODO: Start specific queue
-          console.log('Start queue:', queue.name);
-        },
+        action: () => void startQueue(queue.id, queue.name),
       })
     );
   }
@@ -385,7 +402,7 @@ export async function hideToTray(): Promise<void> {
 }
 
 /**
- * Setup window close handler to minimize to tray instead of closing
+ * Setup window close handler: minimize to tray, or quit if the user turned that off
  */
 export async function setupCloseHandler(): Promise<void> {
   try {
@@ -395,11 +412,20 @@ export async function setupCloseHandler(): Promise<void> {
     await window.onCloseRequested(async (event) => {
       // Prevent default close behavior
       event.preventDefault();
-      // Hide to tray instead
+      // Until the settings are loaded it is unknown whether the user wants to quit
+      const { loaded, settings } = useSettingsStore.getState();
+      if (loaded && !settings.minimize_to_tray) {
+        try {
+          await exit(0);
+          return;
+        } catch (err) {
+          console.error('Failed to quit:', err);
+        }
+      }
       await hideToTray();
     });
     
-    console.log('Window close handler set up - will minimize to tray');
+    console.log('Window close handler set up');
   } catch (err) {
     console.error('Failed to setup close handler:', err);
   }
@@ -441,11 +467,22 @@ export async function initSystemIntegrations(): Promise<void> {
 
   // Rebuild the native menus whenever the UI language changes so their labels
   // stay in sync with the rest of the app (they're built once at startup).
-  if (!menuI18nSubscribed) {
-    menuI18nSubscribed = true;
+  if (!menuListenersWired) {
+    menuListenersWired = true;
     i18n.on('languageChanged', () => {
       initAppMenu().catch(console.error);
       refreshTrayMenu().catch(console.error);
     });
+
+    // The app menu also lists the queues.
+    let listed = queueNames();
+    useQueueStore.subscribe(() => {
+      const names = queueNames();
+      if (names === listed) return;
+      listed = names;
+      initAppMenu().catch(console.error);
+    });
+    // Queues that changed while the first menu was built
+    if (listed !== builtQueueNames) initAppMenu().catch(console.error);
   }
 }

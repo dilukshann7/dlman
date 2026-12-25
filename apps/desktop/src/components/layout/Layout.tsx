@@ -10,7 +10,10 @@ import { cn } from "@/lib/utils";
 
 export function Layout() {
   const devMode = useSettingsStore((s) => s.settings.dev_mode);
-  const { sidebarCollapsed, setSidebarCollapsed, showDevConsole } = useUIStore();
+  // Not the whole store: it changes with every log line
+  const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
+  const setSidebarCollapsed = useUIStore((s) => s.setSidebarCollapsed);
+  const showDevConsole = useUIStore((s) => s.showDevConsole);
   const [consoleCollapsed, setConsoleCollapsed] = useState(false);
 
   return (

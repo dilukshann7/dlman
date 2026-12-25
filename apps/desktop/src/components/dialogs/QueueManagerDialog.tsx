@@ -17,7 +17,8 @@ import { cn } from '@/lib/utils';
 import type { Queue } from '@/types';
 
 export function QueueManagerDialog() {
-  const { showQueueManagerDialog, setShowQueueManagerDialog } = useUIStore();
+  const showQueueManagerDialog = useUIStore((s) => s.showQueueManagerDialog);
+  const setShowQueueManagerDialog = useUIStore((s) => s.setShowQueueManagerDialog);
   const queues = useQueuesArray();
 
   const [selectedQueueId, setSelectedQueueId] = useState<string | null>(null);

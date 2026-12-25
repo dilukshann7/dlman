@@ -6,7 +6,7 @@ import { registerHooks } from 'node:module';
 const boundaryKey = '__dlmanRefreshTestBoundary';
 const mocks = {
   '@tauri-apps/api/core': `export const invoke = (...args) => globalThis.${boundaryKey}.invoke(...args);`,
-  sonner: `export const toast = { success: value => globalThis.${boundaryKey}.toasts.push(value), error: value => globalThis.${boundaryKey}.toasts.push(value) };`,
+  '@/lib/toast': `export const toast = { success: value => globalThis.${boundaryKey}.toasts.push(value), error: value => globalThis.${boundaryKey}.toasts.push(value) };`,
   '@/i18n': 'export default { t: key => key };',
 };
 registerHooks({
