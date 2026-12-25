@@ -362,6 +362,49 @@ impl WebMediaService {
         }
     }
 
+    /// The context to transfer a stored download with. Rows from before video jobs
+    /// existed carry the browser's cookies themselves.
+    pub(crate) async fn context_for_download(
+        &self,
+        download: &Download,
+        source_key: Option<&str>,
+    ) -> Result<WebMediaContext, DlmanError> {
+        if source_key.is_none() && download.cookies.is_some() {
+            let context = legacy_context(&download.url, None, download.cookies.clone());
+            if let Ok(context) = context {
+                return Ok(context.with_user_agent(download.user_agent.clone()));
+            }
+        }
+        self.context_for_job(&download.url, source_key).await
+    }
+
+    /// Keep a browser context for as long as the download that needs it is
+    /// unfinished: it can wait in a queue or stay paused for hours.
+    pub(crate) async fn hold(&self, download: Uuid, source_key: &str) {
+        self.captures.lock().await.hold(download, source_key);
+    }
+
+    pub(crate) async fn release(&self, download: Uuid) {
+        self.captures.lock().await.release(download);
+    }
+
+    /// The exact size of a format's file, if its server also sends parts of it, and
+    /// how many of `connections` it allows at the same time.
+    pub(crate) async fn ranged_size(
+        &self,
+        context: &WebMediaContext,
+        format: &serde_json::Value,
+        proxy: &ProxySettings,
+        connections: u64,
+        cancel: &CancellationToken,
+    ) -> Option<(u64, u64)> {
+        let probe = probe::ranged_size(context, format, proxy, connections);
+        tokio::select! {
+            _ = cancel.cancelled() => None,
+            size = tokio::time::timeout(Duration::from_secs(20), probe) => size.ok()?,
+        }
+    }
+
     pub async fn begin_capture(&self, url: &str) -> Result<WebMediaCapture, DlmanError> {
         if self.shutdown_token().is_cancelled() {
             return Err(error("Media capture is shutting down."));

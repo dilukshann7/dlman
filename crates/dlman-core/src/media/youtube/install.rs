@@ -14,11 +14,17 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 /// No extracted executable may be larger than this.
 const MAX_FILE: u64 = 600 * 1024 * 1024;
+/// Attempts in a row that bring nothing new before the install gives up.
+const RETRIES: u32 = 5;
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+/// A connection that is silent for this long is opened again.
+const STALL: Duration = Duration::from_secs(60);
 pub(super) const RECEIPT: &str = "receipt.json";
 
 /// This target's pinned tools, baked in by the build script.
@@ -71,6 +77,10 @@ impl Catalog {
     pub fn install_dir(&self, base: &Path) -> PathBuf {
         base.join(&self.lock_sha256[..16.min(self.lock_sha256.len())])
     }
+
+    fn staging_dir(&self, base: &Path) -> PathBuf {
+        base.join(format!(".staging-{}", &self.lock_sha256[..16.min(self.lock_sha256.len())]))
+    }
 }
 
 pub(super) fn read_receipt(dir: &Path) -> Option<Receipt> {
@@ -79,6 +89,18 @@ pub(super) fn read_receipt(dir: &Path) -> Option<Receipt> {
 
 fn failure(message: &str) -> DlmanError {
     media_error(&format!("Media tool download failed: {message}"))
+}
+
+struct Stopped {
+    error: DlmanError,
+    /// The archives received so far are good, so the next install continues them.
+    keep: bool,
+}
+
+impl<E: Into<DlmanError>> From<E> for Stopped {
+    fn from(error: E) -> Self {
+        Self { error: error.into(), keep: false }
+    }
 }
 
 /// Download, verify and install every tool, returning the install directory.
@@ -90,16 +112,35 @@ pub(super) async fn install(
     cancel: &CancellationToken,
 ) -> Result<PathBuf, DlmanError> {
     tokio::fs::create_dir_all(base).await?;
-    let staging = base.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+    // Only one install runs at a time, so the next one can find these archives.
+    let staging = catalog.staging_dir(base);
+    clear_staging(base, &staging).await?;
     let result = stage(catalog, client, base, &staging, progress, cancel).await;
-    let installed = match result {
+    let dir = match result {
         Ok(()) => publish(catalog, base, &staging).await,
-        Err(error) => Err(error),
+        Err(Stopped { error, keep: true }) => {
+            let _ = tokio::fs::remove_dir_all(staging.join("tools")).await;
+            return Err(error);
+        }
+        Err(Stopped { error, .. }) => Err(error),
     };
     let _ = tokio::fs::remove_dir_all(&staging).await;
-    let dir = installed?;
+    let dir = dir?;
     progress(InstallProgress { tool: String::new(), phase: "done", downloaded: catalog.download_size(), total: catalog.download_size() });
     Ok(dir)
+}
+
+/// Remove what earlier installs left, except archives this one can continue.
+async fn clear_staging(base: &Path, staging: &Path) -> Result<(), DlmanError> {
+    let mut entries = tokio::fs::read_dir(base).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let leftover = if path == staging { path.join("tools") } else { path };
+        if entry.file_name().to_string_lossy().starts_with(".staging-") {
+            let _ = tokio::fs::remove_dir_all(leftover).await;
+        }
+    }
+    Ok(())
 }
 
 async fn stage(
@@ -109,7 +150,7 @@ async fn stage(
     staging: &Path,
     progress: &(dyn Fn(InstallProgress) + Send + Sync),
     cancel: &CancellationToken,
-) -> Result<(), DlmanError> {
+) -> Result<(), Stopped> {
     let tools = staging.join("tools");
     tokio::fs::create_dir_all(&tools).await?;
     let previous = previous_installs(base);
@@ -130,7 +171,8 @@ async fn stage(
                 let files = tokio::task::spawn_blocking(move || extract(&job, &path, &out))
                     .await
                     .map_err(std::io::Error::other)??;
-                tokio::fs::remove_file(&archive).await?;
+                // The archive stays until every tool is ready: if a later one is
+                // interrupted, this one is not downloaded again.
                 files
             }
         };
@@ -199,43 +241,152 @@ fn reuse(entry: &Entry, previous: &[(PathBuf, Receipt)], out: &Path) -> Option<B
     None
 }
 
+/// Why an archive could not be fetched.
+enum Fetch {
+    /// The connection or the server failed; received data can be continued.
+    Interrupted(DlmanError),
+    /// The received data is not the pinned archive.
+    Corrupt,
+    Failed(DlmanError),
+}
+
+impl From<std::io::Error> for Fetch {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// Fetch an archive, continuing after interruptions from what is already on disk.
 async fn download(
     client: &reqwest::Client,
     entry: &Entry,
     path: &Path,
     cancel: &CancellationToken,
     report: &(dyn Fn(u64) + Send + Sync),
-) -> Result<(), DlmanError> {
-    let mut response = tokio::select! {
-        _ = cancel.cancelled() => return Err(DlmanError::Cancelled),
-        response = client.get(&entry.url).send() => response?,
-    };
-    if !response.status().is_success() {
-        return Err(failure(&format!("{} answered {}", entry.name, response.status())));
-    }
-    if response.content_length().is_some_and(|length| length != entry.size) {
-        return Err(failure(&format!("{} has an unexpected size", entry.name)));
-    }
-    let mut file = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::create(path).await?);
-    let mut digest = Sha256::new();
-    let mut received = 0u64;
+) -> Result<(), Stopped> {
+    let length = || std::fs::metadata(path).map(|info| info.len()).unwrap_or(0);
+    let mut failures = 0;
+    let mut restarted = false;
     loop {
-        let chunk = tokio::select! {
-            _ = cancel.cancelled() => return Err(DlmanError::Cancelled),
-            chunk = response.chunk() => chunk?,
+        let before = length();
+        let error = match fetch(client, entry, path, cancel, report).await {
+            Ok(()) => return Ok(()),
+            Err(Fetch::Failed(error)) => return Err(error.into()),
+            Err(Fetch::Corrupt) => {
+                if before == 0 || restarted {
+                    return Err(failure(&format!("{} failed checksum verification", entry.name)).into());
+                }
+                // The part kept from an earlier attempt may be damaged.
+                tokio::fs::remove_file(path).await?;
+                restarted = true;
+                continue;
+            }
+            Err(Fetch::Interrupted(error)) => error,
         };
-        let Some(chunk) = chunk else { break };
-        received += chunk.len() as u64;
-        if received > entry.size {
-            return Err(failure(&format!("{} is larger than pinned", entry.name)));
+        if length() > before {
+            failures = 0;
         }
-        digest.update(&chunk);
-        file.write_all(&chunk).await?;
-        report(received);
+        if failures >= RETRIES {
+            return Err(Stopped { error, keep: true });
+        }
+        let delay = RETRY_DELAY * 2u32.pow(failures);
+        failures += 1;
+        tracing::warn!(tool = %entry.name, %error, ?delay, "Media tool download interrupted; continuing");
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DlmanError::Cancelled.into()),
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
-    file.flush().await?;
-    if received != entry.size || format!("{:x}", digest.finalize()) != entry.sha256 {
-        return Err(failure(&format!("{} failed checksum verification", entry.name)));
+}
+
+async fn fetch(
+    client: &reqwest::Client,
+    entry: &Entry,
+    path: &Path,
+    cancel: &CancellationToken,
+    report: &(dyn Fn(u64) + Send + Sync),
+) -> Result<(), Fetch> {
+    let kept = path.to_path_buf();
+    let (mut digest, mut received) = tokio::task::spawn_blocking(move || {
+        let mut digest = Sha256::new();
+        let received = match std::fs::File::open(&kept) {
+            Ok(mut file) => std::io::copy(&mut file, &mut digest)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok((digest, received))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    if received > entry.size {
+        return Err(Fetch::Corrupt);
+    }
+    if received < entry.size {
+        let mut request = client.get(&entry.url);
+        if received > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
+        }
+        let interrupted = |error: reqwest::Error| Fetch::Interrupted(error.into());
+        let stalled = |_| Fetch::Interrupted(failure(&format!("{} stopped responding", entry.name)));
+        let mut response = tokio::select! {
+            _ = cancel.cancelled() => return Err(Fetch::Failed(DlmanError::Cancelled)),
+            response = tokio::time::timeout(STALL, request.send()) => response.map_err(stalled)?.map_err(interrupted)?,
+        };
+        let status = response.status();
+        let refused = failure(&format!("{} answered {status}", entry.name));
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let expected = format!("bytes {received}-{}/{}", entry.size - 1, entry.size);
+            if response.headers().get(reqwest::header::CONTENT_RANGE).is_none_or(|range| range != expected.as_str()) {
+                return Err(Fetch::Corrupt);
+            }
+        } else if status == reqwest::StatusCode::OK {
+            if response.content_length().is_some_and(|length| length != entry.size) {
+                return Err(Fetch::Failed(failure(&format!("{} has an unexpected size", entry.name))));
+            }
+            // The whole archive, also when only the rest of it was requested.
+            (digest, received) = (Sha256::new(), 0);
+        } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(Fetch::Corrupt);
+        } else if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+            return Err(Fetch::Interrupted(refused));
+        } else {
+            return Err(Fetch::Failed(refused));
+        }
+        let output = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(received > 0)
+            .truncate(received == 0)
+            .open(path)
+            .await?;
+        let mut file = tokio::io::BufWriter::with_capacity(1 << 20, output);
+        let result = loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => break Err(Fetch::Failed(DlmanError::Cancelled)),
+                chunk = tokio::time::timeout(STALL, response.chunk()) => match chunk {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => break Ok(()),
+                    Ok(Err(error)) => break Err(interrupted(error)),
+                    Err(elapsed) => break Err(stalled(elapsed)),
+                },
+            };
+            received += chunk.len() as u64;
+            if received > entry.size {
+                break Err(Fetch::Failed(failure(&format!("{} is larger than pinned", entry.name))));
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk).await?;
+            report(received);
+        };
+        // What arrived before an interruption is continued.
+        file.flush().await?;
+        result?;
+        if received < entry.size {
+            return Err(Fetch::Interrupted(failure(&format!("{} ended early", entry.name))));
+        }
+    }
+    if format!("{:x}", digest.finalize()) != entry.sha256 {
+        return Err(Fetch::Corrupt);
     }
     Ok(())
 }

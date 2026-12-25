@@ -177,6 +177,79 @@ fn client(settings: &ProxySettings) -> Result<Client, DlmanError> {
         .map_err(|_| error("Cannot create the media inspection HTTP client."))
 }
 
+/// Find the size of a format's file, and how many parts of it the server sends at
+/// the same time, with the headers the extractor chose. Only a server that answers
+/// range requests exactly is sent parallel ones.
+pub(super) async fn ranged_size(
+    context: &WebMediaContext,
+    format: &serde_json::Value,
+    settings: &ProxySettings,
+    connections: u64,
+) -> Option<(u64, u64)> {
+    let client = client(settings).ok()?;
+    let request = |target: &url::Url, range: String| {
+        let mut request = client
+            .get(target.clone())
+            .header(header::RANGE, range)
+            .header(header::ACCEPT_ENCODING, "identity");
+        for (name, value) in format["http_headers"].as_object().into_iter().flatten() {
+            let skip = match name.to_ascii_lowercase().as_str() {
+                "referer" => context.referrer.is_some(),
+                "user-agent" => context.user_agent.is_some(),
+                "accept" | "accept-language" | "origin" => false,
+                _ => true,
+            };
+            if let Some(value) = value.as_str().filter(|_| !skip) {
+                request = request.header(name, value);
+            }
+        }
+        Some(context.request(request, target).ok()?.send())
+    };
+    let mut target = url::Url::parse(&canonical_url(format["url"].as_str()?).ok()?).ok()?;
+    let mut redirects = 0;
+    let size: u64 = loop {
+        let response = request(&target, "bytes=0-0".into())?.await.ok()?;
+        if response.status().is_redirection() && redirects < 8 {
+            redirects += 1;
+            let location = response.headers().get(header::LOCATION)?.to_str().ok()?;
+            let redirected = target.join(location).ok()?;
+            target = url::Url::parse(&canonical_url(redirected.as_str()).ok()?).ok()?;
+            continue;
+        }
+        let encoded = response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|value| value != "identity");
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT || encoded {
+            return None;
+        }
+        break response
+            .headers()
+            .get(header::CONTENT_RANGE)?
+            .to_str()
+            .ok()?
+            .trim()
+            .strip_prefix("bytes 0-0/")?
+            .parse()
+            .ok()?;
+    };
+    let step = size / connections.max(1);
+    if step < 1024 * 1024 {
+        return Some((size, 1));
+    }
+    let parts = (0..connections)
+        .filter_map(|index| request(&target, format!("bytes={}-{}", index * step, (index + 1) * step - 1)));
+    // All answers are held until the last one arrives, so that they overlap.
+    let answers = futures::future::join_all(parts).await;
+    let accepted = answers
+        .iter()
+        .filter(|answer| {
+            answer.as_ref().is_ok_and(|answer| answer.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+        })
+        .count();
+    Some((size, accepted as u64))
+}
+
 pub(super) async fn probe(
     context: &WebMediaContext,
     settings: &ProxySettings,
@@ -370,6 +443,64 @@ mod tests {
         assert!(request
             .to_ascii_lowercase()
             .contains("range: bytes=0-16383"));
+    }
+
+    #[tokio::test]
+    async fn only_an_exact_partial_answer_allows_parallel_ranges() {
+        for (response, size) in [
+            ("206 Partial Content\r\nContent-Range: bytes 0-0/5000", Some((5000, 1))),
+            ("206 Partial Content\r\nContent-Range: bytes 0-0/*", None),
+            ("206 Partial Content\r\nContent-Range: bytes 0-4999/5000", None),
+            ("206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-0/5000", None),
+            ("200 OK", None),
+            ("403 Forbidden", None),
+        ] {
+            let (url, server) = response_server(
+                format!("HTTP/1.1 {response}\r\nContent-Length: 1\r\n\r\nx").into_bytes(),
+            )
+            .await;
+            let format = serde_json::json!({ "url": url, "http_headers": {
+                "User-Agent": "Extractor", "Cookie": "injected=1", "Origin": "https://page.example",
+            }});
+            let context = WebMediaContext::anonymous("https://page.example/watch").unwrap();
+            assert_eq!(ranged_size(&context, &format, &direct(), 8).await, size, "{response}");
+            let request = server.await.unwrap().to_ascii_lowercase();
+            assert!(request.contains("range: bytes=0-0\r\n"));
+            assert!(request.contains("origin: https://page.example"));
+            assert!(request.contains("user-agent: extractor"));
+            assert!(!request.contains("cookie:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_counts_the_connections_a_server_allows() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video.mp4", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let active = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let active = active.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    let request = String::from_utf8_lossy(&buffer[..count]).to_ascii_lowercase();
+                    let range = request.lines().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
+                    let Ok(_permit) = active.try_acquire() else {
+                        let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    };
+                    let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/104857600\r\nContent-Length: {}\r\nConnection: close\r\n\r\nx", if range == "0-0" { 1 } else { 1000 });
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    if range != "0-0" {
+                        // The rest of the body never arrives; the client hangs up.
+                        while stream.read(&mut buffer).await.is_ok_and(|count| count > 0) {}
+                    }
+                });
+            }
+        });
+        let format = serde_json::json!({ "url": url });
+        let context = WebMediaContext::anonymous("https://page.example/watch").unwrap();
+        assert_eq!(ranged_size(&context, &format, &direct(), 8).await, Some((104857600, 3)));
     }
 
     #[tokio::test]

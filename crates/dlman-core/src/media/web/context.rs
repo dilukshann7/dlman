@@ -14,8 +14,13 @@ pub struct WebMediaContext {
     pub(crate) referrer: Option<String>,
     pub(crate) user_agent: Option<String>,
     pub(crate) cookies: Vec<YoutubeSessionCookie>,
+    /// The browser's own header. After `checked` it is kept only if some of its
+    /// cookies have no equivalent in `cookies`.
     pub(crate) cookie_header: Option<String>,
 }
+
+const MAX_COOKIES: usize = 256;
+const MAX_SESSION: usize = 65536;
 
 pub(super) fn header_value(value: &str, limit: usize) -> bool {
     value.len() <= limit
@@ -50,6 +55,10 @@ fn valid_cookie(cookie: &YoutubeSessionCookie) -> bool {
             .value
             .bytes()
             .all(|b| b >= 0x21 && b <= 0x7e && !b";\"\\".contains(&b))
+}
+
+fn cookie_size(cookie: &YoutubeSessionCookie) -> usize {
+    cookie.name.len() + cookie.value.len() + cookie.domain.len() + cookie.path.len()
 }
 
 fn path_matches(path: &str, scope: &str) -> bool {
@@ -90,12 +99,12 @@ impl WebMediaContext {
     pub(super) fn checked(mut self) -> Result<Self, DlmanError> {
         self.url = canonical_url(&self.url)?;
         let source = Url::parse(&self.url).map_err(|_| error("Invalid media source URL."))?;
-        if let Some(referrer) = &self.referrer {
-            canonical_url(referrer)?;
-            if !header_value(referrer, 8192) {
-                return Err(error("Invalid media referrer."));
-            }
-        }
+        // Browsers report an empty, internal or YouTube page here. It identifies
+        // no usable webpage, but it says nothing against the address itself.
+        self.referrer = self
+            .referrer
+            .take()
+            .filter(|value| canonical_url(value).is_ok() && header_value(value, 8192));
         if self
             .user_agent
             .as_ref()
@@ -103,13 +112,17 @@ impl WebMediaContext {
         {
             return Err(error("Invalid browser user agent."));
         }
-        if self.cookies.len() > 256 || self.cookies.iter().any(|cookie| !valid_cookie(cookie)) {
+        if self.cookies.iter().any(|cookie| {
+            [&cookie.domain, &cookie.path, &cookie.name, &cookie.value]
+                .iter()
+                .any(|part| part.chars().any(char::is_control))
+        }) {
             return Err(error(
                 "Invalid browser cookies. Detect this video in the browser again.",
             ));
         }
         self.cookies
-            .retain(|cookie| cookie_matches(cookie, &source));
+            .retain(|cookie| valid_cookie(cookie) && cookie_matches(cookie, &source));
         // A captured request authorizes only this source host. Narrow browser domain
         // cookies to that host before the extractor follows redirects or embeds.
         for cookie in &mut self.cookies {
@@ -117,14 +130,20 @@ impl WebMediaContext {
             cookie.host_only = true;
         }
         if let Some(raw) = self.cookie_header.take() {
-            if !header_value(&raw, 65536) {
+            if raw.chars().any(char::is_control) {
                 return Err(error("Invalid browser Cookie header."));
             }
-            for pair in raw.split(';').filter(|pair| !pair.trim().is_empty()) {
-                let (name, value) = pair
-                    .trim()
-                    .split_once('=')
-                    .ok_or_else(|| error("Invalid browser Cookie header."))?;
+            // Sites also set cookies that a cookie file cannot represent. One of
+            // them must not cost the rest of the session.
+            let pairs: Vec<&str> = raw
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| !pair.is_empty())
+                .collect();
+            let mut size: usize = self.cookies.iter().map(cookie_size).sum();
+            let mut incomplete = false;
+            for pair in &pairs {
+                let (name, value) = pair.split_once('=').unwrap_or(("", pair));
                 let cookie = YoutubeSessionCookie {
                     domain: source.host_str().unwrap_or("").to_owned(),
                     path: "/".into(),
@@ -135,29 +154,38 @@ impl WebMediaContext {
                     host_only: true,
                     expires: None,
                 };
-                if !valid_cookie(&cookie) {
-                    return Err(error("Invalid browser Cookie header."));
-                }
-                if !self.cookies.iter().any(|existing| {
+                if self.cookies.iter().any(|existing| {
                     existing.name == cookie.name
                         && existing.path == cookie.path
                         && existing.domain == cookie.domain
                 }) {
-                    self.cookies.push(cookie);
+                    continue;
                 }
+                if !valid_cookie(&cookie)
+                    || self.cookies.len() >= MAX_COOKIES
+                    || size + cookie_size(&cookie) > MAX_SESSION
+                {
+                    incomplete = true;
+                    continue;
+                }
+                size += cookie_size(&cookie);
+                self.cookies.push(cookie);
             }
+            let header = pairs.join("; ");
+            self.cookie_header = (incomplete && header.len() <= MAX_SESSION).then_some(header);
         }
-        if self.cookies.len() > 256
-            || self
-                .cookies
-                .iter()
-                .map(|c| c.name.len() + c.value.len() + c.domain.len() + c.path.len())
-                .sum::<usize>()
-                > 65536
+        if self.cookies.len() > MAX_COOKIES
+            || self.cookies.iter().map(cookie_size).sum::<usize>() > MAX_SESSION
         {
             return Err(error("Browser session exceeds the supported size."));
         }
         Ok(self)
+    }
+
+    /// Present the browser that owns this session: some servers bind one to it.
+    pub fn with_user_agent(mut self, value: Option<String>) -> Self {
+        self.user_agent = value.filter(|v| !v.trim().is_empty() && header_value(v, 2048));
+        self
     }
 
     pub(super) fn request(
@@ -172,13 +200,18 @@ impl WebMediaContext {
         if let Some(value) = &self.user_agent {
             request = request.header(reqwest::header::USER_AGENT, value);
         }
-        let header = self
-            .cookies
-            .iter()
-            .filter(|cookie| cookie_matches(cookie, target))
-            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
-            .collect::<Vec<_>>()
-            .join("; ");
+        // The browser's own header belongs to the address it was read for.
+        let own = Url::parse(&self.url).is_ok_and(|url| url.origin() == target.origin());
+        let header = match &self.cookie_header {
+            Some(raw) if own => raw.clone(),
+            _ => self
+                .cookies
+                .iter()
+                .filter(|cookie| cookie_matches(cookie, target))
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
         if !header.is_empty() {
             request = request.header(reqwest::header::COOKIE, header);
         }
@@ -280,4 +313,95 @@ fn protect_windows_file(path: &std::path::Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::legacy_context;
+    use super::*;
+
+    const FILE: &str = "https://files.example.com/get/archive.zip";
+
+    fn context(referrer: Option<&str>, cookies: &str) -> Result<WebMediaContext, DlmanError> {
+        legacy_context(FILE, referrer.map(str::to_owned), Some(cookies.to_owned()))
+    }
+
+    fn cookies_sent(context: &WebMediaContext, target: &str) -> Option<String> {
+        let target = Url::parse(target).unwrap();
+        let request = reqwest::Client::new().get(target.clone());
+        let request = context.request(request, &target).unwrap().build().unwrap();
+        let header = request.headers().get(reqwest::header::COOKIE)?;
+        Some(String::from_utf8(header.as_bytes().to_vec()).unwrap())
+    }
+
+    #[test]
+    fn unusable_referrer_is_absent_and_never_blocks_the_address() {
+        for referrer in [
+            "",
+            "about:blank",
+            "chrome-extension://abcdef/popup.html",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://user:secret@example.com/",
+        ] {
+            let context = context(Some(referrer), "sid=secret").unwrap();
+            assert!(context.referrer.is_none(), "{referrer}");
+            assert_eq!(cookies_sent(&context, FILE).as_deref(), Some("sid=secret"));
+        }
+        let page = "https://example.com/downloads";
+        let context = context(Some(page), "sid=secret").unwrap();
+        assert_eq!(context.referrer.as_deref(), Some(page));
+    }
+
+    #[test]
+    fn unrepresentable_cookies_stay_in_the_browser_header_for_its_own_origin() {
+        let raw = "sid=secret; prefs=\"a b\"; path=C:\\x; nameless; na/me=1; city=Z\u{fc}rich";
+        // Checking twice, as the inspection does, must not lose or add anything.
+        let context = context(None, raw).unwrap().checked().unwrap();
+        assert_eq!(cookies_sent(&context, FILE).as_deref(), Some(raw));
+        let elsewhere = "https://cdn.example.net/archive.zip";
+        assert_eq!(cookies_sent(&context, elsewhere), None);
+        let (_, file) = context.tool_args().unwrap();
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(text.contains("\tsid\tsecret"));
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn excessive_cookies_do_not_discard_the_session() {
+        let many: Vec<String> = (0..300).map(|index| format!("c{index}={index}")).collect();
+        let many = format!("sid=secret; {}", many.join("; "));
+        let context = context(None, &many).unwrap();
+        assert_eq!(context.cookies.len(), MAX_COOKIES);
+        assert_eq!(cookies_sent(&context, FILE).as_deref(), Some(many.as_str()));
+
+        let value = "x".repeat(8000);
+        let huge: String = (0..12).map(|index| format!("; b{index}={value}")).collect();
+        let huge = format!("sid=secret{huge}");
+        let context = self::context(None, &huge).unwrap();
+        assert!(cookies_sent(&context, FILE).unwrap().starts_with("sid=secret; b0="));
+        assert!(context.tool_args().is_ok());
+    }
+
+    #[test]
+    fn control_characters_are_still_rejected() {
+        for cookies in ["sid=secret\r\nInjected: true", "sid=se\0cret", "a=1; b=\t2"] {
+            assert!(context(None, cookies).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_user_agent_accompanies_the_session_only_when_valid() {
+        let context = context(None, "sid=secret").unwrap();
+        let agent = |context: WebMediaContext| context.checked().unwrap().user_agent;
+        let browser = "Mozilla/5.0 (Windows NT 10.0) Firefox/140.0";
+        assert_eq!(
+            agent(context.clone().with_user_agent(Some(browser.into()))).as_deref(),
+            Some(browser)
+        );
+        for invalid in ["", " ", "agent\r\nCookie: stolen"] {
+            assert!(agent(context.clone().with_user_agent(Some(invalid.into()))).is_none());
+        }
+        let long = "x".repeat(2049);
+        assert!(agent(context.with_user_agent(Some(long))).is_none());
+    }
 }

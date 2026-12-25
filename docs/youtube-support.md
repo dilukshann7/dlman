@@ -48,15 +48,21 @@ Download All includes video qualities, not the separate MP3 conversion choice.
 YouTube jobs share DLMan's download list, queues, destination and category
 controls, speed limits, pause/resume, Retry, and cancel. Pause stops the process
 tree and retains partial data. Resume re-extracts fresh URLs for the same format.
-If that format disappears, the job fails explicitly instead of changing quality.
+If that format disappears, another format of the same quality and container is
+used; if there is none, the job fails explicitly.
+A download's own speed limit applies to its video. The limit of a queue and the
+global limit apply to each running video separately, because the media tool
+cannot share a budget with other downloads: several videos at once may exceed
+them together.
 Transfer, conversion, verification and publication all occupy the queue slot.
 The completed file is published only after ffprobe verifies its streams.
 
 Partial files use the configured temp-storage policy. Their chosen UUID-specific
 directory is persisted in the job's `youtube.stage_dir` metadata, including in
 data exports. Changing the destination requires pausing first; the retained
-stage stays in place and the completed file is copied to the new destination.
-Removing an incomplete history entry retains its stage for manual recovery.
+stage stays in place and the completed file is moved to the new destination, or
+copied when that is on another disk. Removing an incomplete entry deletes its
+stage.
 Completed output files are deleted only when explicitly requested.
 
 ## Media tools: downloaded on first use
@@ -76,7 +82,9 @@ What is downloaded, and how it is checked:
   anything is extracted.
 - Extraction writes only the named executables, at most 600 MiB each, into a
   staging directory inside `<app data>/media-tools/`, which is renamed into
-  place once every tool is ready. Nothing is left behind on failure or cancel.
+  place once every tool is ready. If the connection fails, downloaded
+  archives are kept there so that the next attempt continues them; after a cancel
+  or any other failure nothing is left behind.
 - Release builds also bake the digest of every extracted executable (recorded
   by `tools/fetch-media-tools.py` in CI), and every load verifies the installed
   files against them. Verification is cached per file by size and modification

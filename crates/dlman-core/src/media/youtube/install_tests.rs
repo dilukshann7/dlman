@@ -134,6 +134,74 @@ async fn an_update_downloads_only_changed_tools_and_removes_the_old_install() {
     assert!(!old.exists(), "installs for older pins are removed");
 }
 
+/// Serves one file with range support, but closes every connection after `limit`
+/// bytes of the body. Returns the ranges that were requested.
+async fn unreliable(body: Vec<u8>, limit: usize) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = ranges.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = vec![0; 2048];
+            let n = socket.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
+            let start = request
+                .lines()
+                .find_map(|line| line.strip_prefix("range: bytes=")?.trim_end_matches('-').parse::<usize>().ok());
+            seen.lock().unwrap().push(start.map_or("all".into(), |start| start.to_string()));
+            let from = start.unwrap_or(0);
+            let head = match start {
+                Some(start) => format!("206 Partial Content\r\nContent-Range: bytes {start}-{}/{}", body.len() - 1, body.len()),
+                None => "200 OK".into(),
+            };
+            let head = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() - from);
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body[from..body.len().min(from + limit)]).await;
+        }
+    });
+    (url, ranges)
+}
+
+#[tokio::test]
+async fn an_interrupted_archive_is_continued_not_started_over() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = fixture("abababababababababab", &[7u8; 250]).await;
+    let (url, ranges) = unreliable(fixture.ytdlp.clone(), 100).await;
+    fixture.catalog.tools[0].url = url;
+    let dir = install(&fixture.catalog, &reqwest::Client::new(), root.path(), &quiet, &CancellationToken::new()).await.unwrap();
+    assert_eq!(*ranges.lock().unwrap(), ["all", "100", "200"]);
+    assert_eq!(std::fs::read(dir.join(exe("yt-dlp"))).unwrap(), fixture.ytdlp);
+}
+
+#[tokio::test]
+async fn a_failed_install_keeps_its_archives_for_the_next_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = fixture("cdcdcdcdcdcdcdcdcdcd", &[7u8; 250]).await;
+    let (url, ranges) = unreliable(fixture.ytdlp.clone(), 1000).await;
+    fixture.catalog.tools[0].url = url;
+    let working = fixture.catalog.tools[2].url.clone();
+    let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.catalog.tools[2].url = format!("http://{}/deno.zip", closing.local_addr().unwrap());
+    tokio::spawn(async move { while closing.accept().await.is_ok() {} });
+    let run = |catalog: Catalog| {
+        let root = root.path().to_owned();
+        async move { install(&catalog, &reqwest::Client::new(), &root, &quiet, &CancellationToken::new()).await }
+    };
+    assert!(run(fixture.catalog.clone()).await.is_err());
+    let staging = fixture.catalog.staging_dir(root.path());
+    assert!(staging.join("yt-dlp.download").is_file());
+    assert!(!staging.join("tools").exists());
+
+    // A damaged part is noticed and fetched again.
+    std::fs::write(staging.join("ffmpeg.download"), b"damaged").unwrap();
+    fixture.catalog.tools[2].url = working;
+    let dir = run(fixture.catalog.clone()).await.unwrap();
+    assert_eq!(*ranges.lock().unwrap(), ["all"], "yt-dlp is downloaded once");
+    assert_eq!(std::fs::read(dir.join(exe("ffmpeg"))).unwrap(), b"ffmpeg build");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn a_checksum_mismatch_installs_nothing() {
     let root = tempfile::tempdir().unwrap();

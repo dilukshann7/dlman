@@ -197,7 +197,7 @@ impl MediaTools {
         proxy: &ProxySettings,
         cancel: CancellationToken,
         session: Option<&BrowserSession>,
-    ) -> Result<Value, DlmanError> {
+    ) -> Result<Value, Failure> {
         let mut args = self.args(proxy)?;
         let cookies = session.map(CookieFile::create).transpose()?;
         if let Some(cookies) = &cookies {
@@ -210,16 +210,20 @@ impl MediaTools {
             "--".into(),
             url.into(),
         ]);
+        self.extract(&args, cancel).await
+    }
+
+    async fn extract(&self, args: &[String], cancel: CancellationToken) -> Result<Value, Failure> {
         let bytes = capture(
             &self.yt_dlp,
-            &args,
+            args,
             cancel,
             Duration::from_secs(150),
             8 * 1024 * 1024,
         )
         .await?;
         serde_json::from_slice(&bytes)
-            .map_err(|_| media_error("The media tool returned invalid metadata."))
+            .map_err(|_| media_error("The media tool returned invalid metadata.").into())
     }
 
     pub async fn metadata_context(
@@ -227,7 +231,7 @@ impl MediaTools {
         context: &crate::media::web::WebMediaContext,
         proxy: &ProxySettings,
         cancel: CancellationToken,
-    ) -> Result<Value, DlmanError> {
+    ) -> Result<Value, Failure> {
         let mut args = self.args(proxy)?;
         let (headers, _cookie_file) = context.tool_args()?;
         args.extend(headers);
@@ -238,16 +242,7 @@ impl MediaTools {
             "--".into(),
             context.url.clone(),
         ]);
-        let bytes = capture(
-            &self.yt_dlp,
-            &args,
-            cancel,
-            Duration::from_secs(150),
-            8 * 1024 * 1024,
-        )
-        .await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| media_error("The media tool returned invalid metadata."))
+        self.extract(&args, cancel).await
     }
 }
 
@@ -262,6 +257,59 @@ pub(super) fn not_installed() -> DlmanError {
     media_error(&format!("{NOT_INSTALLED} Download them once in Settings > Media tools to use video and audio downloads."))
 }
 
+/// A failed media step, and whether repeating it later can succeed.
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub error: DlmanError,
+    pub retry: bool,
+    /// The site answered, but did not allow the request.
+    pub refused: bool,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<DlmanError> for Failure {
+    fn from(error: DlmanError) -> Self {
+        Self { error, retry: false, refused: false }
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(error: std::io::Error) -> Self {
+        DlmanError::from(error).into()
+    }
+}
+
+impl From<Failure> for DlmanError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
+
+/// Whether an extraction failed because of the connection or an overloaded site.
+fn is_transient(diagnostic: &str) -> bool {
+    [
+        "timed out",
+        "timeout",
+        "connection",
+        "transporterror",
+        "getaddrinfo",
+        "name resolution",
+        "unreachable",
+        "incomplete read",
+        "incompleteread",
+        "eof occurred",
+        "http error 429",
+        "http error 5",
+    ]
+    .iter()
+    .any(|sign| diagnostic.contains(sign))
+}
+
 pub(super) fn process_failure(stderr: &[u8], fallback: &str) -> DlmanError {
     // Classify bounded diagnostics without exposing proxy credentials, URLs or local paths.
     let diagnostic = String::from_utf8_lossy(stderr).to_lowercase();
@@ -271,10 +319,62 @@ pub(super) fn process_failure(stderr: &[u8], fallback: &str) -> DlmanError {
     {
         return media_error("YouTube blocked this request with a bot check. Public videos can also require verification. Use Verify in browser, complete the check, then share the session through the DLMan extension.");
     }
+    if is_disk_full(&diagnostic) {
+        return media_error("There is not enough free space on the disk that holds the temporary files. Free some space, then use Retry.");
+    }
     media_error(fallback)
 }
 
-pub(super) async fn capped(
+fn is_disk_full(diagnostic: &str) -> bool {
+    diagnostic.contains("no space left on device") || diagnostic.contains("not enough space on the disk")
+}
+
+/// A transfer uses addresses that were just extracted, so most failures come from
+/// the connection or the site. Repeating it does not help with these.
+pub(super) fn transfer_failure(stderr: &[u8], fallback: &str) -> Failure {
+    let diagnostic = String::from_utf8_lossy(stderr).to_lowercase();
+    let lasting = is_disk_full(&diagnostic)
+        || diagnostic.contains("not a bot")
+        || diagnostic.contains("drm")
+        || diagnostic.contains("error: postprocessing")
+        || diagnostic.contains("permission denied");
+    Failure {
+        error: process_failure(stderr, fallback),
+        retry: !lasting,
+        refused: ["403", "429", "503", "509"]
+            .iter()
+            .any(|status| diagnostic.contains(&format!("http error {status}"))),
+    }
+}
+
+/// Read to the end, so that the tool never blocks on a full pipe, and keep the
+/// last `max` bytes: the reason for a failure is written last. Also tells which of
+/// the `signs` were written at any time.
+pub(super) async fn tail<const N: usize>(
+    mut source: impl AsyncRead + Unpin,
+    max: usize,
+    signs: [&str; N],
+) -> Result<(Vec<u8>, [bool; N]), DlmanError> {
+    let mut found = [false; N];
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = source.read(&mut chunk).await?;
+        bytes.extend_from_slice(&chunk[..n]);
+        if n > 0 && bytes.len() <= 2 * max {
+            continue;
+        }
+        for (found, sign) in found.iter_mut().zip(signs) {
+            *found |= bytes.windows(sign.len()).any(|part| part == sign.as_bytes());
+        }
+        bytes.drain(..bytes.len().saturating_sub(max));
+        if n == 0 {
+            return Ok((bytes, found));
+        }
+    }
+}
+
+async fn capped(
     mut source: impl AsyncRead + Unpin,
     max: usize,
 ) -> Result<Vec<u8>, DlmanError> {
@@ -298,7 +398,7 @@ pub(super) async fn capture(
     cancel: CancellationToken,
     timeout: Duration,
     limit: usize,
-) -> Result<Vec<u8>, DlmanError> {
+) -> Result<Vec<u8>, Failure> {
     let mut process = ProcessTree::spawn(executable, args)?;
     let stdout = process.child.stdout.take().ok_or_else(tool_error)?;
     let stderr = process.child.stderr.take().ok_or_else(tool_error)?;
@@ -308,13 +408,19 @@ pub(super) async fn capture(
                 process.child.wait().await.map_err(DlmanError::from)
             })?;
         if !status.success() {
-            return Err(process_failure(&diagnostics, "This public video could not be processed. It may be unavailable or require an account."));
+            return Err(Failure {
+                error: process_failure(&diagnostics, "This public video could not be processed. It may be unavailable or require an account."),
+                retry: is_transient(&String::from_utf8_lossy(&diagnostics).to_lowercase()),
+                refused: false,
+            });
         }
         Ok(out)
     };
     let result = tokio::select! {
-        _ = cancel.cancelled() => Err(DlmanError::Cancelled),
-        result = tokio::time::timeout(timeout, work) => result.unwrap_or_else(|_| Err(media_error("Media inspection timed out."))),
+        _ = cancel.cancelled() => Err(DlmanError::Cancelled.into()),
+        result = tokio::time::timeout(timeout, work) => result.unwrap_or_else(|_| {
+            Err(Failure { error: media_error("Media inspection timed out."), retry: true, refused: false })
+        }),
     };
     // Reap descendants even when output bounds, cancellation or timeout ends collection.
     process.stop().await?;
@@ -413,6 +519,40 @@ mod tests {
                 .contains("Transfer failed; partial files retained."));
             assert!(!error.to_string().contains("bot check"));
         }
+    }
+
+    #[test]
+    fn only_failures_that_can_pass_are_repeated() {
+        for (stderr, retry) in [
+            ("ERROR: unable to download video data: HTTP Error 503: Service Unavailable", true),
+            ("ERROR: fragment 7 not found, unable to continue", true),
+            ("ERROR: Sign in to confirm you're not a bot.", false),
+            ("ERROR: unable to write data: [Errno 28] No space left on device", false),
+            ("ERROR: Postprocessing: Conversion failed!", false),
+        ] {
+            let failure = transfer_failure(stderr.as_bytes(), "Transfer failed.");
+            assert_eq!(failure.retry, retry, "{stderr}");
+            assert_eq!(failure.refused, stderr.contains("503"), "{stderr}");
+        }
+        assert!(process_failure(b"[Errno 28] No space left on device", "Transfer failed.")
+            .to_string()
+            .contains("not enough free space"));
+        assert!(is_transient("error: unable to download webpage: http error 502: bad gateway"));
+        assert!(is_transient("(caused by transporterror('timed out'))"));
+        assert!(!is_transient("error: [youtube] abc: private video"));
+    }
+
+    #[tokio::test]
+    async fn long_diagnostics_keep_their_end() {
+        // The first sign is dropped long before the end, the second never comes.
+        let mut text = b"frame= 1 fps=0.0\rSegment 7 failed, skipping\r".to_vec();
+        text.extend(b"frame= 1 fps=0.0\r".repeat(20_000));
+        text.extend_from_slice(b"ERROR: not a bot");
+        let (kept, found) = tail(text.as_slice(), 1024, ["failed, skipping", "ends early"]).await.unwrap();
+        assert_eq!(kept.len(), 1024);
+        assert!(kept.ends_with(b"ERROR: not a bot"));
+        assert_eq!(found, [true, false]);
+        assert!(capped(text.as_slice(), 1024).await.is_err());
     }
 
     #[test]

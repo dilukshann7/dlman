@@ -22,6 +22,8 @@ pub mod youtube;
 pub mod web;
 mod web_transfer;
 pub mod dash;
+#[cfg(test)]
+mod end_to_end_tests;
 
 use crate::error::DlmanError;
 use dlman_types::{DetectedMedia, MediaProtocol, MediaVariant};

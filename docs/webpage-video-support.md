@@ -15,7 +15,7 @@ The approved scope excludes builds, Cargo compilation, dev servers, app launches
 
 - Started on `codex/webpage-video-detection` from a clean checkout.
 - Interface decision: reuse existing video preview and selection wire shapes, with a separate `web_media` persisted job field and generic commands. YouTube validation remains separate.
-- Browser capture tickets expire after 10 minutes. Captured request context remains only in memory for up to 30 minutes so closing the dialog does not invalidate a queued transfer. After expiry or restart, recapture is required.
+- Browser capture tickets expire after 10 minutes. Captured request context remains only in memory, for up to 30 minutes or for as long as a download that uses it is unfinished, so closing the dialog does not invalidate a queued transfer. After expiry or an app restart, recapture is required.
 
 ## HTML5 and KVS players
 

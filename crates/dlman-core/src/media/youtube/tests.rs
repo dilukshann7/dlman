@@ -280,7 +280,7 @@ async fn pause_all_waits_for_the_managed_task_and_preserves_its_identity() {
         .tasks
         .lock()
         .await
-        .insert(download.id, YoutubeTask { cancel, join });
+        .insert(download.id, YoutubeTask { cancel, join, limit: AppliedLimit::default() });
     core.pause_all_downloads().await.unwrap();
     assert!(stopped.load(Ordering::Acquire));
     let paused = core.get_download(download.id).await.unwrap();
@@ -290,4 +290,153 @@ async fn pause_all_waits_for_the_managed_task_and_preserves_its_identity() {
     assert!(!core.youtube.tasks.lock().await.contains_key(&download.id));
     core.youtube.shutdown().await;
     core.scheduler.stop().await;
+}
+
+
+async fn test_core(root: &std::path::Path) -> DlmanCore {
+    let core = DlmanCore::new(root.join("data")).await.unwrap();
+    core.scheduler.stop().await;
+    core
+}
+
+/// A row in the state of a running video, with a task that ends as `result` says.
+async fn running(core: &DlmanCore, stage: &std::path::Path, limit: Option<u64>, result: Result<(), DlmanError>) -> (Download, CancellationToken) {
+    let mut download = Download::new(
+        "https://www.youtube.com/watch?v=abcdefghijk".into(),
+        stage.join("out"),
+        Uuid::nil(),
+    );
+    download.status = DownloadStatus::Downloading;
+    download.filename = "Clip.mp4".into();
+    download.youtube = Some(json!({
+        "selection": {"identity":"Youtube:abcdefghijk", "format_id":"137+140", "container":"mp4", "quality":"1080p", "output_mode":"video"},
+        "stage_dir": stage.join(format!("youtube-{}", download.id)),
+    }));
+    core.download_manager.db().upsert_download(&download).await.unwrap();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let join = tokio::spawn(async move {
+        token.cancelled().await;
+        result
+    });
+    let applied = AppliedLimit::default();
+    if let Some(limit) = limit {
+        applied.set(limit);
+    }
+    core.youtube.tasks.lock().await.insert(download.id, YoutubeTask { cancel: cancel.clone(), join, limit: applied });
+    (download, cancel)
+}
+
+#[tokio::test]
+async fn a_process_that_does_not_stop_cleanly_leaves_no_row_downloading() {
+    let root = tempfile::tempdir().unwrap();
+    let core = test_core(root.path()).await;
+    let (broken, _) = running(&core, root.path(), None, Err(media_error("did not stop"))).await;
+    let (other, _) = running(&core, root.path(), None, Ok(())).await;
+    assert!(core.pause_all_downloads().await.is_err());
+    for id in [broken.id, other.id] {
+        assert_eq!(core.get_download(id).await.unwrap().status, DownloadStatus::Paused);
+    }
+}
+
+#[tokio::test]
+async fn a_new_limit_restarts_only_videos_that_download_with_another_one() {
+    let root = tempfile::tempdir().unwrap();
+    let core = test_core(root.path()).await;
+    let limit = |limit: u64| -> QueueOptions { serde_json::from_value(json!({ "speed_limit": limit })).unwrap() };
+    core.update_queue(Uuid::nil(), limit(5000)).await.unwrap();
+    let (follows, follows_token) = running(&core, root.path(), Some(5000), Ok(())).await;
+    let (own, own_token) = running(&core, root.path(), Some(1000), Ok(())).await;
+    core.download_manager.db().update_download_speed_limit(own.id, Some(1000)).await.unwrap();
+    // Between downloading and publishing there is nothing a limit applies to.
+    let (converting, converting_token) = running(&core, root.path(), None, Ok(())).await;
+    // Its browser session is gone: it can finish, but not start again.
+    let (bound, bound_token) = running(&core, root.path(), Some(5000), Ok(())).await;
+    let mut row = core.get_download(bound.id).await.unwrap();
+    row.youtube.as_mut().unwrap()["requires_browser_session"] = json!(true);
+    core.download_manager.db().upsert_download(&row).await.unwrap();
+
+    let options: QueueOptions = serde_json::from_value(json!({ "name": "Other name" })).unwrap();
+    core.update_queue(Uuid::nil(), options).await.unwrap();
+    let mut settings = core.get_settings().await;
+    settings.global_speed_limit = Some(9000);
+    core.update_settings(settings.clone()).await.unwrap();
+    core.refresh_media_limits(None).await;
+    assert!(!follows_token.is_cancelled(), "the queue is still the stricter limit");
+
+    // The stricter global limit applies in the background, without failing the save.
+    settings.global_speed_limit = Some(4000);
+    core.update_settings(settings).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), follows_token.cancelled()).await.unwrap();
+    assert!(!own_token.is_cancelled() && !converting_token.is_cancelled() && !bound_token.is_cancelled());
+
+    core.update_download_speed_limit(own.id, Some(2000)).await.unwrap();
+    assert!(own_token.is_cancelled());
+    assert_eq!(core.get_download(own.id).await.unwrap().speed_limit, Some(2000));
+    assert_eq!(core.get_download(converting.id).await.unwrap().status, DownloadStatus::Downloading);
+    let _ = follows;
+}
+
+#[tokio::test]
+async fn deleting_an_unfinished_video_deletes_its_partial_files_only() {
+    let root = tempfile::tempdir().unwrap();
+    let core = test_core(root.path()).await;
+    let (download, _) = running(&core, root.path(), None, Ok(())).await;
+    let stage = root.path().join(format!("youtube-{}", download.id));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("media.mp4.part"), b"part").unwrap();
+    core.delete_download(download.id, false).await.unwrap();
+    assert!(!stage.exists());
+    assert!(core.get_download(download.id).await.is_err());
+
+    // A folder with any other name is not one this app made for the download.
+    let (mut download, _) = running(&core, root.path(), None, Ok(())).await;
+    let foreign = root.path().join("videos");
+    std::fs::create_dir_all(&foreign).unwrap();
+    for value in [foreign.to_str().unwrap(), "youtube-relative"] {
+        download.youtube.as_mut().unwrap()["stage_dir"] = json!(value);
+        assert!(owned_stage(&download).is_none());
+    }
+    core.download_manager.db().upsert_download(&download).await.unwrap();
+    core.delete_download(download.id, true).await.unwrap();
+    assert!(foreign.exists());
+}
+
+#[tokio::test]
+async fn partial_files_without_a_download_are_deleted_once() {
+    let root = tempfile::tempdir().unwrap();
+    let core = test_core(root.path()).await;
+    let (known, _) = running(&core, root.path(), None, Ok(())).await;
+    let temp = root.path().join("data").join("temp");
+    let folder = |name: String| {
+        let path = temp.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let orphan = folder(format!("youtube-{}", Uuid::new_v4()));
+    let web_orphan = folder(format!("web-media-{}", Uuid::new_v4()));
+    let kept = [folder(format!("youtube-{}", known.id)), folder("youtube-notes".into()), folder(Uuid::new_v4().to_string())];
+    core.remove_orphaned_stages().await;
+    assert!(!orphan.exists() && !web_orphan.exists());
+    assert!(kept.iter().all(|path| path.exists()));
+}
+
+#[tokio::test]
+async fn media_tools_can_be_removed_once_nothing_uses_them() {
+    let root = tempfile::tempdir().unwrap();
+    let service = YoutubeService::default();
+    let base = root.path().join("media-tools");
+    std::fs::create_dir_all(&base).unwrap();
+    service.configure_downloads(base.clone());
+    let inspection = tokio::spawn(async {});
+    while !inspection.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    service.inspection_tasks.lock().await.insert(Uuid::new_v4(), inspection);
+    let in_use = service.in_use.read().await;
+    assert!(service.remove_tools().await.is_err());
+    assert!(base.exists());
+    drop(in_use);
+    service.remove_tools().await.unwrap();
+    assert!(!base.exists());
 }

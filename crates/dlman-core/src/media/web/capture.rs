@@ -28,7 +28,11 @@ struct ContextEntry {
 pub(super) struct CaptureStore {
     captures: HashMap<Uuid, CaptureEntry>,
     contexts: HashMap<String, ContextEntry>,
+    /// Context keys of unfinished downloads, by download id.
+    held: HashMap<Uuid, String>,
 }
+
+const MAX_CONTEXTS: usize = 1024;
 
 pub(super) fn source_key(page: &str, source: &str) -> Result<String, DlmanError> {
     let mut source =
@@ -87,8 +91,9 @@ fn valid_claim(client: &str, tab: i64) -> Result<(), DlmanError> {
 
 impl CaptureStore {
     fn clean(&mut self) {
+        let held: std::collections::HashSet<_> = self.held.values().collect();
         self.contexts
-            .retain(|_, entry| entry.updated.elapsed() < CONTEXT_TTL);
+            .retain(|key, entry| held.contains(key) || entry.updated.elapsed() < CONTEXT_TTL);
         for entry in self.captures.values_mut() {
             if entry.created.elapsed() >= CAPTURE_TTL {
                 entry.result.status = "expired".into();
@@ -96,6 +101,42 @@ impl CaptureStore {
                 entry.owner = None;
             }
         }
+    }
+
+    pub(super) fn hold(&mut self, download: Uuid, key: &str) {
+        self.held.insert(download, key.to_owned());
+    }
+
+    pub(super) fn release(&mut self, download: Uuid) {
+        if let Some(entry) = self
+            .held
+            .remove(&download)
+            .and_then(|key| self.contexts.get_mut(&key))
+        {
+            // Adding the same video again must not depend on when it was captured.
+            entry.updated = Instant::now();
+        }
+    }
+
+    /// Drop the oldest contexts no download needs, except those about to be renewed.
+    fn make_room(&mut self, incoming: &std::collections::HashSet<&String>) -> bool {
+        let added = incoming
+            .iter()
+            .filter(|key| !self.contexts.contains_key(**key))
+            .count();
+        while self.contexts.len() + added > MAX_CONTEXTS {
+            let oldest = self
+                .contexts
+                .iter()
+                .filter(|(key, _)| !incoming.contains(key) && !self.held.values().any(|held| held == *key))
+                .min_by_key(|(_, entry)| entry.updated)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else {
+                return false;
+            };
+            self.contexts.remove(&oldest);
+        }
+        true
     }
 
     pub(super) fn begin(&mut self, value: &str) -> Result<WebMediaCapture, DlmanError> {
@@ -242,13 +283,7 @@ impl CaptureStore {
         if ids.len() > 64 {
             return Err(error("This page has reached the 64-source capture limit."));
         }
-        let new_contexts = prepared
-            .iter()
-            .filter(|(key, _, _, _)| !self.contexts.contains_key(key))
-            .map(|(key, _, _, _)| key)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        if self.contexts.len() + new_contexts > 1024 {
+        if !self.make_room(&prepared.iter().map(|(key, _, _, _)| key).collect()) {
             return Err(error(
                 "Browser session capacity reached. Wait a few minutes and Retry.",
             ));
@@ -347,7 +382,7 @@ impl CaptureStore {
         self.clean();
         let context = context.checked()?;
         let key = source_key(page, &context.url)?;
-        if self.contexts.len() >= 1024 && !self.contexts.contains_key(&key) {
+        if !self.make_room(&std::collections::HashSet::from([&key])) {
             return Err(error(
                 "Browser session capacity reached. Wait a few minutes and Retry.",
             ));
@@ -368,6 +403,7 @@ impl CaptureStore {
     pub(super) fn clear(&mut self) {
         self.captures.clear();
         self.contexts.clear();
+        self.held.clear();
     }
 
     fn revision_for(&self, key: &str, context: &WebMediaContext) -> Uuid {
@@ -402,6 +438,35 @@ mod tests {
         assert_eq!(store.capture(capture.id).unwrap().status, "expired");
         assert!(store.context(PAGE, &key).is_ok());
         store.contexts.get_mut(&key).unwrap().updated = Instant::now() - CONTEXT_TTL;
+        assert!(store.context(PAGE, &key).is_err());
+    }
+
+    fn anonymous(store: &mut CaptureStore, index: usize) -> String {
+        let url = format!("https://cdn.example.com/{index}/master");
+        store
+            .legacy(PAGE, WebMediaContext::anonymous(&url).unwrap())
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn an_unfinished_download_keeps_its_context() {
+        let mut store = CaptureStore::default();
+        let key = anonymous(&mut store, 0);
+        let download = Uuid::new_v4();
+        store.hold(download, &key);
+        let old = Instant::now() - CONTEXT_TTL;
+        store.contexts.get_mut(&key).unwrap().updated = old;
+        assert!(store.context(PAGE, &key).is_ok());
+
+        for index in 1..=MAX_CONTEXTS + 5 {
+            anonymous(&mut store, index);
+        }
+        assert_eq!(store.contexts.len(), MAX_CONTEXTS);
+        assert!(store.context(PAGE, &key).is_ok());
+
+        store.release(download);
+        store.contexts.get_mut(&key).unwrap().updated = old;
         assert!(store.context(PAGE, &key).is_err());
     }
 

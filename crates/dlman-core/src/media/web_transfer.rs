@@ -56,17 +56,21 @@ impl DlmanCore {
             &settings.temp_storage,
             &download.destination,
             &self.youtube_data_dir,
-            download.size,
+            // The tracks and the file merged from them exist at the same time.
+            download.size.map(|size| size.saturating_mul(2)),
         )
         .join(format!("web-media-{}", download.id));
         download.web_media = Some(
             serde_json::to_value(WebMediaJob {
                 selection,
                 stage_dir,
-                source_key,
+                source_key: source_key.clone(),
             })
             .map_err(|_| invalid("Cannot persist video selection."))?,
         );
+        if let Some(key) = &source_key {
+            self.web_media.hold(download.id, key).await;
+        }
         self.download_manager
             .db()
             .upsert_download(&download)
@@ -78,6 +82,60 @@ impl DlmanCore {
             self.start_youtube(download.id).await?;
         }
         Ok(download)
+    }
+
+    /// Give a stream from before video jobs existed the job it would get today: its
+    /// row holds only the manifest address. It keeps its folder, queue and limit.
+    pub(super) async fn adopt_stream(
+        &self,
+        download: &mut Download,
+        preview: &YoutubePreview,
+    ) -> Result<YoutubeJob, DlmanError> {
+        let variant = preview
+            .variants
+            .iter()
+            .find(|variant| variant.output_mode == YoutubeOutput::Video)
+            .ok_or_else(|| invalid("No video format is available."))?;
+        let name = super::youtube::safe_web_filename(&download.filename, &variant.container)?;
+        let settings = self.get_settings().await;
+        let selection = WebMediaSelection {
+            identity: preview.identity.clone(),
+            format_id: variant.id.clone(),
+            container: variant.container.clone(),
+            quality: variant.quality.clone(),
+            output_mode: YoutubeOutput::Video,
+        };
+        let stage_dir = crate::engine::resolve_segment_cache_dir(
+            &settings.temp_storage,
+            &download.destination,
+            &self.youtube_data_dir,
+            variant.size.map(|size| size.saturating_mul(2)),
+        )
+        .join(format!("web-media-{}", download.id));
+        download.filename = self
+            .unique_filename(&download.destination, &name, Some(download.id))
+            .await;
+        download.size = variant.size;
+        download.downloaded = 0;
+        download.web_media = Some(
+            serde_json::to_value(WebMediaJob {
+                selection: selection.clone(),
+                stage_dir: stage_dir.clone(),
+                source_key: None,
+            })
+            .map_err(|_| invalid("Cannot persist video selection."))?,
+        );
+        self.download_manager.db().upsert_download(download).await?;
+        self.emit(CoreEvent::DownloadUpdated {
+            download: download.clone(),
+        });
+        // What the former downloader fetched cannot be continued.
+        self.remove_old_segments(download).await;
+        Ok(YoutubeJob {
+            selection,
+            stage_dir,
+            requires_browser_session: false,
+        })
     }
 
     /// Compatibility intake for manifest URLs received outside the quality dialog.

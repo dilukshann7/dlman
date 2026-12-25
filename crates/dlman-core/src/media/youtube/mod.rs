@@ -1,6 +1,7 @@
 //! Public, individual YouTube downloads using pinned bundled executables.
 mod install;
 mod metadata;
+mod plan;
 mod process;
 mod tools;
 mod transfer;
@@ -73,6 +74,26 @@ struct InspectionEntry {
 pub(crate) struct YoutubeTask {
     cancel: CancellationToken,
     join: tokio::task::JoinHandle<Result<(), DlmanError>>,
+    limit: AppliedLimit,
+}
+
+/// The total speed limit the running media tool was started with, 0 for none.
+/// Empty while no tool downloads, when a new limit needs no restart.
+#[derive(Clone, Default)]
+pub(crate) struct AppliedLimit(Arc<std::sync::Mutex<Option<u64>>>);
+
+impl AppliedLimit {
+    fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, limit: u64) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(limit);
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
 
 pub struct YoutubeService {
@@ -85,6 +106,10 @@ pub struct YoutubeService {
     verification: Mutex<verification::VerificationStore>,
     inspections: Mutex<HashMap<Uuid, InspectionEntry>>,
     slots: Semaphore,
+    /// Extractions for downloads, which must not wait for those of open dialogs.
+    job_slots: Semaphore,
+    /// Shared by everything that runs the media tools, and taken alone to remove them.
+    in_use: tokio::sync::RwLock<()>,
     inspection_tasks: Mutex<HashMap<Uuid, tokio::task::JoinHandle<()>>>,
     pub(crate) tasks: Mutex<HashMap<Uuid, YoutubeTask>>,
     pub(crate) controls: Mutex<()>,
@@ -102,6 +127,8 @@ impl Default for YoutubeService {
             verification: Mutex::new(verification::VerificationStore::default()),
             inspections: Mutex::new(HashMap::new()),
             slots: Semaphore::new(2),
+            job_slots: Semaphore::new(4),
+            in_use: tokio::sync::RwLock::new(()),
             inspection_tasks: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             controls: Mutex::new(()),
@@ -235,9 +262,8 @@ impl YoutubeService {
     /// Delete downloaded tools. Refused while media work could be using them.
     pub async fn remove_tools(&self) -> Result<(), DlmanError> {
         let _installing = self.install.try_lock().map_err(|_| media_error("The media tools are downloading."))?;
-        if !self.tasks.lock().await.is_empty() || !self.inspection_tasks.lock().await.is_empty() {
-            return Err(media_error("Stop video and audio downloads before removing the media tools."));
-        }
+        let _unused = self.in_use.try_write()
+            .map_err(|_| media_error("Stop video and audio downloads before removing the media tools."))?;
         let base = self.download_base()?;
         match tokio::fs::remove_dir_all(&base).await {
             Ok(()) => {}
@@ -255,7 +281,8 @@ impl YoutubeService {
         proxy: &ProxySettings,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, DlmanError> {
-        self.tools()?.metadata_context(context, proxy, cancel).await
+        let _in_use = self.in_use.read().await;
+        Ok(self.tools()?.metadata_context(context, proxy, cancel).await?)
     }
 
     pub async fn inspect(
@@ -308,6 +335,7 @@ impl YoutubeService {
         let task = tokio::spawn(async move {
             let _work = work;
             let _permit = permit;
+            let _in_use = service.in_use.read().await;
             let inspected = async {
                 let tools = service.tools()?;
                 let value = tools
@@ -478,7 +506,8 @@ impl DlmanCore {
             &settings.temp_storage,
             &download.destination,
             &self.youtube_data_dir,
-            download.size,
+            // The tracks and the file merged from them exist at the same time.
+            download.size.map(|size| size.saturating_mul(2)),
         )
         .join(format!("youtube-{}", download.id));
         download.youtube = Some(
@@ -505,6 +534,15 @@ impl DlmanCore {
     pub(crate) async fn start_youtube(&self, id: Uuid) -> Result<(), DlmanError> {
         let transfer = self.download_manager.admission.enter()?;
         let _control = self.youtube.controls.lock().await;
+        self.launch_media(id, transfer).await
+    }
+
+    /// Requires the `controls` lock.
+    async fn launch_media(
+        &self,
+        id: Uuid,
+        transfer: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) -> Result<(), DlmanError> {
         let mut tasks = self.youtube.tasks.lock().await;
         if tasks.get(&id).is_some_and(|task| !task.join.is_finished()) {
             return Ok(());
@@ -514,8 +552,13 @@ impl DlmanCore {
         if download.status == DownloadStatus::Completed {
             return Err(media_error("This download is already complete."));
         }
-        let checked = (|| -> Result<YoutubeJob, DlmanError> {
+        let checked = (|| -> Result<Option<YoutubeJob>, DlmanError> {
             let web = download.web_media.is_some();
+            if !web && download.youtube.is_none() && crate::is_streaming_url(&download.url) {
+                // Added before these jobs existed; the transfer gives it one.
+                crate::media::web::canonical_url(&download.url)?;
+                return Ok(None);
+            }
             let job: YoutubeJob = if let Some(value) = download.web_media.clone() {
                 let job: WebMediaJob = serde_json::from_value(value)
                     .map_err(|_| media_error("Invalid stored video selection. Add the video again."))?;
@@ -533,15 +576,11 @@ impl DlmanCore {
             };
             if web { crate::media::web::canonical_url(&download.url)?; }
             else { canonical_url(&download.url)?; }
-            let prefix = if web { "web-media" } else { "youtube" };
-            if !job.stage_dir.is_absolute()
-                || job.stage_dir.file_name().and_then(|v| v.to_str())
-                    != Some(format!("{prefix}-{id}").as_str())
-            {
+            if owned_stage(&download).is_none() {
                 return Err(media_error("Invalid YouTube staging location."));
             }
             validate_stored_filename(&download.filename, &job.selection.container)?;
-            Ok(job)
+            Ok(Some(job))
         })();
         let job = match checked {
             Ok(job) => job,
@@ -574,9 +613,15 @@ impl DlmanCore {
         let core = self.clone();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        let limit = AppliedLimit::default();
+        let applied = limit.clone();
         let join = tokio::spawn(async move {
             let _transfer = transfer;
-            let result = transfer::run(&core, download, job, token.clone()).await;
+            let _in_use = core.youtube.in_use.read().await;
+            let result = transfer::run(&core, id, job, &applied, &token).await;
+            if result.is_ok() {
+                core.web_media.release(id).await;
+            }
             if !token.is_cancelled() {
                 if let Err(error) = result {
                     let message = error.to_string();
@@ -598,26 +643,97 @@ impl DlmanCore {
             }
             Ok(())
         });
-        tasks.insert(id, YoutubeTask { cancel, join });
+        tasks.insert(id, YoutubeTask { cancel, join, limit });
         Ok(())
     }
 
-    pub(crate) async fn stop_youtube(
-        &self,
-        id: Uuid,
-        status: DownloadStatus,
-    ) -> Result<(), DlmanError> {
-        let _control = self.youtube.controls.lock().await;
-        if let Some(task) = self.youtube.tasks.lock().await.remove(&id) {
-            task.cancel.cancel();
-            task.join.await.map_err(|_| {
-                media_error("YouTube transfer did not stop cleanly; staging was retained.")
-            })??;
+    /// Requires the `controls` lock.
+    async fn end_media_task(&self, id: Uuid) -> Result<(), DlmanError> {
+        let task = self.youtube.tasks.lock().await.remove(&id);
+        let Some(task) = task else {
+            return Ok(());
+        };
+        task.cancel.cancel();
+        task.join.await.map_err(|_| {
+            media_error("YouTube transfer did not stop cleanly; staging was retained.")
+        })?
+    }
+
+    /// The download's own limit if it has one, else the stricter of the queue and
+    /// global limits. 0 means unlimited.
+    async fn media_limit(&self, id: Uuid) -> Result<u64, DlmanError> {
+        let download = self.get_download(id).await?;
+        if let Some(limit) = download.speed_limit {
+            return Ok(limit);
         }
-        // A completion that won the race must not be changed into a pause/cancel.
-        if self.get_download(id).await?.status == DownloadStatus::Completed {
+        let queue = self.queue_manager.get_queue(download.queue_id).await;
+        let global = self.get_settings().await.global_speed_limit;
+        Ok([queue.and_then(|queue| queue.speed_limit), global]
+            .into_iter()
+            .flatten()
+            .filter(|limit| *limit > 0)
+            .min()
+            .unwrap_or(0))
+    }
+
+    /// Apply changed speed limits to running videos. The media tool cannot change
+    /// its limit, so those it affects continue in a new process; the others are not
+    /// interrupted. Call this after the new limits are stored.
+    pub(crate) async fn refresh_media_limits(&self, only: Option<Uuid>) {
+        let running: Vec<Uuid> = self
+            .youtube
+            .tasks
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, task)| !task.join.is_finished() && task.limit.get().is_some())
+            .map(|(id, _)| *id)
+            .filter(|id| only.is_none_or(|only| only == *id))
+            .collect();
+        for id in running {
+            if let Err(error) = self.refresh_media_limit(id).await {
+                tracing::warn!(%id, %error, "Could not apply the new speed limit to a running video");
+            }
+        }
+    }
+
+    async fn refresh_media_limit(&self, id: Uuid) -> Result<(), DlmanError> {
+        let transfer = self.download_manager.admission.enter()?;
+        let _control = self.youtube.controls.lock().await;
+        let applied = self
+            .youtube
+            .tasks
+            .lock()
+            .await
+            .get(&id)
+            .filter(|task| !task.join.is_finished())
+            .and_then(|task| task.limit.get());
+        let Some(applied) = applied else {
+            return Ok(());
+        };
+        if applied == self.media_limit(id).await? {
             return Ok(());
         }
+        let download = self.get_download(id).await?;
+        // A download whose browser session is gone can finish but not start again.
+        if let Some(web) = &download.web_media {
+            let key = web["source_key"].as_str();
+            self.web_media.context_for_download(&download, key).await?;
+        } else if let Some(job) = &download.youtube {
+            let required = job["requires_browser_session"].as_bool() == Some(true);
+            self.youtube.browser_session(&download.url, required).await?;
+        }
+        if let Err(error) = self.end_media_task(id).await {
+            self.set_media_status(id, DownloadStatus::Paused).await?;
+            return Err(error);
+        }
+        if self.get_download(id).await?.status != DownloadStatus::Downloading {
+            return Ok(());
+        }
+        self.launch_media(id, transfer).await
+    }
+
+    async fn set_media_status(&self, id: Uuid, status: DownloadStatus) -> Result<(), DlmanError> {
         self.download_manager
             .db()
             .update_download_status(id, status, None)
@@ -628,6 +744,96 @@ impl DlmanCore {
             error: None,
         });
         Ok(())
+    }
+
+    /// Delete what an unfinished video left on disk. Call this after its row is
+    /// deleted: a file that cannot be deleted must not bring the row back.
+    pub(crate) async fn remove_media_files(&self, download: &Download) {
+        self.web_media.release(download.id).await;
+        if let Some(stage) = owned_stage(download) {
+            remove_owned_dir(&stage).await;
+            if let Some(folder) = stage.parent() {
+                crate::engine::scratch::remove_if_unused(folder);
+            }
+        }
+        let copy = download
+            .destination
+            .join(format!(".dlman-{}.publishing", download.id));
+        if tokio::fs::symlink_metadata(&copy).await.is_ok_and(|info| info.is_file()) {
+            if let Err(error) = tokio::fs::remove_file(&copy).await {
+                tracing::warn!(%error, "Could not delete an unfinished video copy");
+            }
+        }
+        self.remove_old_segments(download).await;
+    }
+
+    /// The former stream downloader kept its segments next to the output, or in the
+    /// default folder when it continued a download.
+    pub(crate) async fn remove_old_segments(&self, download: &Download) {
+        let default = self.get_settings().await.default_download_path;
+        for folder in [&download.destination, &default] {
+            remove_owned_dir(&folder.join(format!(".dlman_hls_{}", download.id))).await;
+        }
+    }
+
+    /// Earlier versions did not delete the partial files of deleted videos.
+    pub(crate) async fn remove_orphaned_stages(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(self.youtube_data_dir.join("temp")).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let id = name.to_str().and_then(|name| {
+                let id = name.strip_prefix("youtube-").or_else(|| name.strip_prefix("web-media-"))?;
+                Uuid::parse_str(id).ok()
+            });
+            // The row exists before the folder does, so a new download is never missed.
+            let Some(id) = id else { continue };
+            if matches!(self.download_manager.db().load_download(id).await, Ok(None)) {
+                remove_owned_dir(&entry.path()).await;
+            }
+        }
+    }
+
+    pub(crate) async fn stop_youtube(
+        &self,
+        id: Uuid,
+        status: DownloadStatus,
+    ) -> Result<(), DlmanError> {
+        let _control = self.youtube.controls.lock().await;
+        let stopped = self.end_media_task(id).await;
+        // A completion that won the race must not be changed into a pause/cancel.
+        if self.get_download(id).await?.status == DownloadStatus::Completed {
+            return Ok(());
+        }
+        // The task is gone either way. Without this the row would stay `Downloading`
+        // with nothing that could finish or stop it.
+        self.set_media_status(id, status).await?;
+        stopped
+    }
+}
+
+/// The stage of a stored job, if it has the location this app would give it.
+fn owned_stage(download: &Download) -> Option<PathBuf> {
+    let (prefix, job) = if let Some(job) = &download.web_media {
+        ("web-media", job)
+    } else {
+        ("youtube", download.youtube.as_ref()?)
+    };
+    let stage = PathBuf::from(job["stage_dir"].as_str()?);
+    let name = format!("{prefix}-{}", download.id);
+    (stage.is_absolute() && stage.file_name()?.to_str()? == name).then_some(stage)
+}
+
+async fn remove_owned_dir(path: &std::path::Path) {
+    let Ok(info) = tokio::fs::symlink_metadata(path).await else {
+        return;
+    };
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return;
+    }
+    if let Err(error) = tokio::fs::remove_dir_all(path).await {
+        tracing::warn!(%error, "Could not delete the partial files of a video");
     }
 }
 

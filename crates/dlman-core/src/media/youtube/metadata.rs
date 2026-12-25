@@ -1,7 +1,7 @@
 //! Format normalization adapted from Rusty IDM; MP3 is an explicit conversion.
 use super::{canonical_url, media_error};
 use crate::DlmanError;
-use dlman_types::{YoutubeOutput, YoutubePreview, YoutubeVariant};
+use dlman_types::{YoutubeOutput, YoutubePreview, YoutubeSelection, YoutubeVariant};
 use serde_json::Value;
 
 fn clean(value: &str, limit: usize) -> String {
@@ -75,12 +75,29 @@ fn bitrate(f: &Value, field: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The original track ranks above the default one, dubs and audio descriptions
+/// below. yt-dlp's own default for a track without the field is -1.
+fn language_rank(f: &Value) -> i64 {
+    f["language_preference"].as_i64().unwrap_or(-1)
+}
+
+/// The value yt-dlp gives to commentary and other alternate tracks of a manifest.
+const ALTERNATE: i64 = -2;
+
+fn source_rank(f: &Value) -> i64 {
+    f["source_preference"].as_i64().unwrap_or(-1)
+}
+
 fn compatible_audio(video_ext: &str, audio: &Value) -> bool {
     let extension = audio["ext"].as_str().unwrap_or("");
     let codec = audio["acodec"].as_str().unwrap_or("");
     match video_ext {
         "mp4" => {
-            matches!(extension, "m4a" | "mp4") && (codec == "aac" || codec.starts_with("mp4a"))
+            matches!(extension, "m4a" | "mp4")
+                && (codec == "aac"
+                    || codec.starts_with("mp4a")
+                    // HLS renditions without CODECS carry AAC or another codec MP4 holds.
+                    || (codec == "unknown" && hls(audio)))
         }
         "webm" => extension == "webm" && matches!(codec, "opus" | "vorbis"),
         _ => false,
@@ -139,6 +156,29 @@ fn quality_key(f: &Value) -> (u32, u32, String) {
     (resolution, fps, quality)
 }
 
+fn hls(f: &Value) -> bool {
+    matches!(f["protocol"].as_str(), Some("m3u8" | "m3u8_native"))
+}
+
+/// Whether the format is one file at an HTTP address, not a list of fragments.
+pub(super) fn single_file(f: &Value) -> bool {
+    f["protocol"]
+        .as_str()
+        .is_none_or(|protocol| matches!(protocol, "http" | "https"))
+}
+
+/// A plain file resumes exactly and has a known size; manifests need one
+/// request for every few seconds of video.
+fn protocol_rank(f: &Value) -> u8 {
+    if single_file(f) {
+        0
+    } else if hls(f) {
+        2
+    } else {
+        1
+    }
+}
+
 fn container_rank(container: &str) -> u8 {
     match container {
         "mp4" => 0,
@@ -149,14 +189,22 @@ fn container_rank(container: &str) -> u8 {
 
 struct PreviewCandidate {
     variant: YoutubeVariant,
+    language: i64,
     h264: bool,
+    protocol: u8,
     bitrate: f64,
 }
 impl PreviewCandidate {
     fn preference(&self, other: &Self) -> std::cmp::Ordering {
-        container_rank(&self.variant.container)
-            .cmp(&container_rank(&other.variant.container))
+        other
+            .language
+            .cmp(&self.language)
+            .then_with(|| {
+                container_rank(&self.variant.container)
+                    .cmp(&container_rank(&other.variant.container))
+            })
             .then_with(|| other.h264.cmp(&self.h264))
+            .then_with(|| self.protocol.cmp(&other.protocol))
             .then_with(|| other.bitrate.total_cmp(&self.bitrate))
             .then_with(|| self.variant.id.cmp(&other.variant.id))
     }
@@ -203,24 +251,33 @@ pub fn parse_web_preview(url: &str, value: &Value) -> Result<YoutubePreview, Dlm
     {
         return Err(media_error("Invalid media identity."));
     }
-    // Progressive HTML5/KVS formats often contain no codec information at all.
-    // Preserve unknown codecs as unknown; requiring an explicit vcodec discarded
-    // every quality from these otherwise valid video player configurations.
-    let mut normalized = value.clone();
-    if let Some(formats) = normalized["formats"].as_array_mut() {
-        for format in formats {
-            normalize_web_progressive(format);
-        }
-    } else {
-        normalize_web_progressive(&mut normalized);
-    }
+    let normalized = normalize_web(value);
     parse_formats(url, &normalized, format!("{extractor}:{media_id}"), false)
 }
 
-fn normalize_web_progressive(format: &mut Value) {
-    let direct = format["protocol"]
-        .as_str()
-        .is_none_or(|protocol| matches!(protocol, "http" | "https"))
+/// Progressive HTML5/KVS formats and playlists without CODECS contain no codec
+/// information at all. Preserve unknown codecs as unknown; requiring an explicit
+/// vcodec discarded every quality from these otherwise valid videos.
+fn normalize_web(value: &Value) -> Value {
+    let mut normalized = value.clone();
+    if let Some(formats) = normalized["formats"].as_array_mut() {
+        // Renditions that are all marked as alternatives come next to the sound of
+        // the video itself, which has no entry of its own.
+        let separate_audio = formats
+            .iter()
+            .any(|f| hls(f) && f["vcodec"] == "none" && f["acodec"] != "none" && source_rank(f) > ALTERNATE);
+        for format in formats {
+            normalize_web_codecs(format, separate_audio);
+        }
+    } else {
+        normalize_web_codecs(&mut normalized, false);
+    }
+    normalized
+}
+
+fn normalize_web_codecs(format: &mut Value, separate_audio: bool) {
+    let hls = hls(format);
+    let direct = (hls || single_file(format))
         && format["url"]
             .as_str()
             .and_then(|value| url::Url::parse(value).ok())
@@ -229,7 +286,14 @@ fn normalize_web_progressive(format: &mut Value) {
         format["ext"].as_str(),
         Some("mp4" | "m4v" | "mov" | "webm" | "mkv" | "flv" | "ogv")
     );
-    if !direct || !video_container || format["vcodec"].as_str() == Some("none") {
+    if !direct || !video_container {
+        return;
+    }
+    if format["vcodec"].as_str() == Some("none") {
+        if hls && format["acodec"].is_null() {
+            // An audio rendition: its playlist entry never names the codec.
+            format["acodec"] = Value::String("unknown".into());
+        }
         return;
     }
     if format["vcodec"].is_null() {
@@ -237,14 +301,103 @@ fn normalize_web_progressive(format: &mut Value) {
     }
     if format["acodec"].is_null() {
         // Treat progressive files as muxed while their audio codec is unknown.
-        // Do not append another audio track or classify them as silent.
-        format["acodec"] = Value::String("unknown".into());
+        // Do not append another audio track or classify them as silent. With
+        // audio renditions of its own, a playlist's video has no sound.
+        let audio = if hls && separate_audio { "none" } else { "unknown" };
+        format["acodec"] = Value::String(audio.into());
+    }
+    if hls {
+        // Playlist entries are numbered, or named after their bitrate.
+        return;
     }
     if format["format_note"].as_str().is_none_or(str::is_empty) {
         if let Some(label) = format["format_id"].as_str().map(str::to_owned) {
             format["format_note"] = Value::String(label);
         }
     }
+}
+
+fn formats(value: &Value) -> Option<&[Value]> {
+    value["formats"]
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| value["url"].as_str().map(|_| std::slice::from_ref(value)))
+}
+
+/// The raw formats behind a stored selector, if the site still offers them all.
+/// The quality list keeps one winner per quality, so it cannot answer this.
+fn selected_formats(value: &Value, selector: &str) -> Option<Vec<Value>> {
+    let formats = formats(value)?;
+    selector
+        .split('+')
+        .map(|id| {
+            formats
+                .iter()
+                .find(|f| f["format_id"].as_str() == Some(id) && f["has_drm"].as_bool() != Some(true))
+                .cloned()
+        })
+        .collect()
+}
+
+/// The formats to download for a stored selection. Which format represents a
+/// quality in the list can change between two inspections, and so can the ids of
+/// some sites. Without the stored format, another one of the same quality and
+/// container is as good.
+pub(super) fn resolve(
+    value: &Value,
+    preview: &YoutubePreview,
+    selection: &YoutubeSelection,
+    web: bool,
+) -> Option<(YoutubeSelection, Vec<Value>)> {
+    if preview.identity != selection.identity {
+        return None;
+    }
+    let normalized;
+    let value = if web {
+        normalized = normalize_web(value);
+        &normalized
+    } else {
+        value
+    };
+    // Outside YouTube an id can be a mere position in a playlist.
+    let unchanged = |formats: &Vec<Value>| {
+        !web || formats
+            .iter()
+            .any(|f| has_video(f) && quality_key(f).2 == selection.quality)
+    };
+    if let Some(formats) = selected_formats(value, &selection.format_id).filter(unchanged) {
+        return Some((selection.clone(), formats));
+    }
+    let variant = preview.variants.iter().find(|variant| {
+        variant.output_mode == selection.output_mode
+            && variant.container == selection.container
+            && variant.quality == selection.quality
+    })?;
+    let mut selection = selection.clone();
+    selection.format_id = variant.id.clone();
+    let formats = selected_formats(value, &selection.format_id)?;
+    Some((selection, formats))
+}
+
+pub(super) fn selected_size(value: &Value, selected: &[Value]) -> Option<u64> {
+    let duration = duration(value);
+    selected
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(size(f, duration)?))
+        .filter(|bytes| *bytes > 0 && *bytes <= i64::MAX as u64)
+}
+
+pub(super) fn duration(value: &Value) -> Option<f64> {
+    positive_number(&value["duration"])
+}
+
+/// Whether the finished file must have sound. One format with an unlisted audio
+/// codec may turn out to be a silent clip.
+pub(super) fn expects_audio(selected: &[Value]) -> bool {
+    selected.len() > 1
+        || selected
+            .iter()
+            .any(|f| has_audio(f) && f["acodec"].as_str() != Some("unknown"))
 }
 
 fn parse_formats(
@@ -273,11 +426,8 @@ fn parse_formats(
         return Err(media_error("DRM-protected videos are unsupported."));
     }
     let title = clean(value["title"].as_str().unwrap_or("Video"), 160);
-    let duration = positive_number(&value["duration"]);
-    let formats = value["formats"]
-        .as_array()
-        .map(Vec::as_slice)
-        .or_else(|| value["url"].as_str().map(|_| std::slice::from_ref(value)))
+    let duration = duration(value);
+    let formats = formats(value)
         .ok_or_else(|| media_error("No video formats are available."))?;
     let audio_tracks: Vec<_> = formats
         .iter()
@@ -290,8 +440,13 @@ fn parse_formats(
         .collect();
     let preferred_audio = |extension: &str| {
         audio_tracks.iter().copied().max_by(|a, b| {
-            compatible_audio(extension, a)
-                .cmp(&compatible_audio(extension, b))
+            // A dub must not win because of its container or a fractionally higher bitrate.
+            language_rank(a)
+                .cmp(&language_rank(b))
+                .then_with(|| source_rank(a).cmp(&source_rank(b)))
+                .then_with(|| {
+                    compatible_audio(extension, a).cmp(&compatible_audio(extension, b))
+                })
                 .then_with(|| bitrate(a, "abr").total_cmp(&bitrate(b, "abr")))
                 .then_with(|| b["format_id"].as_str().cmp(&a["format_id"].as_str()))
         })
@@ -307,7 +462,11 @@ fn parse_formats(
                     && f["has_drm"].as_bool() != Some(true)
                     && id(&f["format_id"]).is_some()
             })
-            .max_by(|a, b| bitrate(a, "abr").total_cmp(&bitrate(b, "abr")))
+            .max_by(|a, b| {
+                language_rank(a)
+                    .cmp(&language_rank(b))
+                    .then_with(|| bitrate(a, "abr").total_cmp(&bitrate(b, "abr")))
+            })
     });
     let mut candidates = std::collections::BTreeMap::new();
     for f in formats
@@ -332,12 +491,13 @@ fn parse_formats(
             "webm" => webm_audio,
             _ => fallback_audio,
         };
-        let (selector, container, audio, bytes) = if has_audio(f) {
+        let (selector, container, audio, bytes, language) = if has_audio(f) {
             (
                 video_id,
                 extension.to_owned(),
                 clean(f["acodec"].as_str().unwrap_or("unknown"), 32),
                 size(f, duration),
+                language_rank(f),
             )
         } else if let Some(track) = best_audio {
             let audio_id = id(&track["format_id"]).expect("filtered");
@@ -354,6 +514,7 @@ fn parse_formats(
                     .zip(size(track, duration))
                     .and_then(|(a, b)| a.checked_add(b))
                     .filter(|bytes| *bytes <= i64::MAX as u64),
+                language_rank(track),
             )
         } else if !youtube && !formats.iter().any(|format| has_audio(format)) {
             // A genuinely silent clip is still a valid video; do not manufacture audio.
@@ -362,6 +523,7 @@ fn parse_formats(
                 extension.to_owned(),
                 "none".into(),
                 size(f, duration),
+                language_rank(f),
             )
         } else {
             continue;
@@ -389,7 +551,9 @@ fn parse_formats(
                 fps: f["fps"].as_f64().and_then(frame_rate),
                 output_mode: YoutubeOutput::Video,
             },
+            language,
             h264: codec == "h264" || codec.starts_with("avc1") || codec.starts_with("avc3"),
+            protocol: protocol_rank(f),
             bitrate: bitrate(f, "vbr"),
         };
         let key = (resolution, fps, quality);
@@ -605,6 +769,144 @@ mod web_tests {
         ] {
             assert!(parse_web_preview(url, &fixture()).is_err());
         }
+    }
+
+    fn hls(id: &str, extra: Value) -> Value {
+        let mut format = json!({"format_id":id, "ext":"mp4", "protocol":"m3u8_native",
+            "url":format!("https://cdn.example/{id}.m3u8"), "vcodec":null, "acodec":null});
+        format.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        format
+    }
+
+    #[test]
+    fn playlists_without_codecs_are_offered_with_their_sound() {
+        let url = "https://video.example/watch";
+        let muxed = json!({"id":"master", "formats":[
+            hls("800", json!({"height":360, "tbr":800})), hls("6200", json!({"height":720, "tbr":6200}))
+        ]});
+        let preview = parse_web_preview(url, &muxed).unwrap();
+        let ids: Vec<_> = preview.variants.iter().map(|v| (v.id.as_str(), v.audio.as_str())).collect();
+        assert_eq!(ids, [("6200", "unknown"), ("800", "unknown")]);
+        let selection = select(&preview, 0);
+        let (_, formats) = resolve(&muxed, &preview, &selection, true).unwrap();
+        assert!(!expects_audio(&formats), "the clip may turn out to be silent");
+
+        // The sound is in a rendition of its own, whose codec is not listed either.
+        let separate = json!({"id":"master", "formats":[
+            hls("a-en", json!({"vcodec":"none", "language":"en"})), hls("6200", json!({"height":720}))
+        ]});
+        let preview = parse_web_preview(url, &separate).unwrap();
+        assert_eq!(preview.variants.len(), 1);
+        assert_eq!((preview.variants[0].id.as_str(), preview.variants[0].container.as_str()), ("6200+a-en", "mp4"));
+        let (_, formats) = resolve(&separate, &preview, &select(&preview, 0), true).unwrap();
+        assert!(expects_audio(&formats));
+        assert_eq!(formats[0]["acodec"], "none", "otherwise yt-dlp drops the second track");
+
+        // Only an alternative has an entry: the main sound is in the video.
+        let alternate = json!({"id":"master", "formats":[
+            hls("a-commentary", json!({"vcodec":"none", "source_preference":-2})), hls("6200", json!({"height":720}))
+        ]});
+        let preview = parse_web_preview(url, &alternate).unwrap();
+        assert_eq!((preview.variants[0].id.as_str(), preview.variants[0].audio.as_str()), ("6200", "unknown"));
+
+        let bare = json!({"id":"media", "formats":[hls("0", json!({}))]});
+        assert_eq!(parse_web_preview(url, &bare).unwrap().variants.len(), 1);
+    }
+
+    #[test]
+    fn the_original_language_wins_over_dubs() {
+        let track = |id: &str, ext: &str, codec: &str, rate: u32, preference: i64| json!({"format_id":id, "ext":ext,
+            "vcodec":"none", "acodec":codec, "abr":rate, "language_preference":preference});
+        let value = json!({"id":"clip", "formats":[
+            {"format_id":"v", "ext":"mp4", "height":1080, "vcodec":"avc1", "acodec":"none"},
+            track("dub", "m4a", "mp4a.40.2", 192, -1), track("original", "m4a", "mp4a.40.2", 128, 10),
+            track("described", "m4a", "mp4a.40.2", 256, -10)
+        ]});
+        let preview = parse_web_preview("https://video.example/watch", &value).unwrap();
+        assert_eq!(preview.variants[0].id, "v+original");
+        // The container follows the chosen pair.
+        let value = json!({"id":"clip", "formats":[
+            {"format_id":"v", "ext":"mp4", "height":1080, "vcodec":"avc1", "acodec":"none"},
+            track("dub", "m4a", "mp4a.40.2", 192, -1), track("original", "webm", "opus", 128, 10)
+        ]});
+        let preview = parse_web_preview("https://video.example/watch", &value).unwrap();
+        assert_eq!((preview.variants[0].id.as_str(), preview.variants[0].container.as_str()), ("v+original", "mkv"));
+        let muxed = |id: &str, rate: u32, preference: i64| json!({"format_id":id, "ext":"mp4", "height":720,
+            "vcodec":"avc1", "acodec":"mp4a.40.2", "tbr":rate, "language_preference":preference});
+        let value = json!({"id":"clip", "formats":[muxed("dub", 3000, -1), muxed("original", 2000, 10)]});
+        let preview = parse_web_preview("https://video.example/watch", &value).unwrap();
+        assert_eq!(preview.variants[0].id, "original");
+    }
+
+    #[test]
+    fn a_plain_file_is_preferred_to_a_stream_of_the_same_quality() {
+        let format = |id: &str, protocol: &str, ext: &str, codec: &str, rate: u32| json!({"format_id":id, "ext":ext,
+            "protocol":protocol, "height":720, "vcodec":codec, "acodec":"aac", "tbr":rate});
+        let best = |formats: Value| {
+            let value = json!({"id":"clip", "formats":formats});
+            parse_web_preview("https://video.example/watch", &value).unwrap().variants[0].id.clone()
+        };
+        assert_eq!(best(json!([format("hls", "m3u8_native", "mp4", "avc1", 3000), format("file", "https", "mp4", "avc1", 2500)])), "file");
+        assert_eq!(best(json!([format("hls", "m3u8_native", "mp4", "avc1", 3000), format("file", "https", "webm", "vp9", 2500)])), "hls");
+    }
+
+    fn select(preview: &YoutubePreview, index: usize) -> YoutubeSelection {
+        let variant = &preview.variants[index];
+        YoutubeSelection {
+            identity: preview.identity.clone(),
+            format_id: variant.id.clone(),
+            container: variant.container.clone(),
+            quality: variant.quality.clone(),
+            output_mode: variant.output_mode,
+        }
+    }
+
+    #[test]
+    fn a_stored_selection_survives_a_different_quality_list() {
+        let url = "https://www.youtube.com/watch?v=abcdefghijk";
+        let video = |id: &str, codec: &str, rate: u32| json!({"format_id":id, "ext":"mp4", "height":1080,
+            "vcodec":codec, "acodec":"none", "filesize":1000, "tbr":rate});
+        let audio = json!({"format_id":"140", "ext":"m4a", "vcodec":"none", "acodec":"mp4a.40.2", "filesize":100});
+        let info = |formats: Value| json!({"id":"abcdefghijk", "formats":formats});
+        let stored = info(json!([video("399", "av01", 900), audio]));
+        let selection = select(&parse_preview(url, &stored).unwrap(), 0);
+        assert_eq!(selection.format_id, "399+140");
+
+        // Another format represents 1080p now, but the stored one still exists.
+        let listed = info(json!([video("399", "av01", 900), video("137", "avc1", 2000), audio]));
+        let preview = parse_preview(url, &listed).unwrap();
+        assert!(!selection.matches(&preview));
+        let (kept, formats) = resolve(&listed, &preview, &selection, false).unwrap();
+        assert_eq!(kept, selection);
+        assert_eq!(selected_size(&listed, &formats), Some(1100));
+
+        // It is gone: the same quality in the same container replaces it.
+        let replaced = info(json!([video("137", "avc1", 2000), audio]));
+        let preview = parse_preview(url, &replaced).unwrap();
+        let (other, formats) = resolve(&replaced, &preview, &selection, false).unwrap();
+        assert_eq!((other.format_id.as_str(), formats.len()), ("137+140", 2));
+
+        let mut protected = listed.clone();
+        protected["formats"][0]["has_drm"] = json!(true);
+        let preview = parse_preview(url, &protected).unwrap();
+        assert_eq!(resolve(&protected, &preview, &selection, false).unwrap().0.format_id, "137+140");
+        let mut lower = selection.clone();
+        lower.format_id = "134+140".into();
+        lower.quality = "360p".into();
+        assert!(resolve(&listed, &parse_preview(url, &listed).unwrap(), &lower, false).is_none());
+    }
+
+    #[test]
+    fn a_playlist_position_is_not_mistaken_for_the_stored_quality() {
+        let url = "https://video.example/watch";
+        let info = |low: &str, high: &str| json!({"id":"master", "formats":[
+            hls(low, json!({"height":360})), hls(high, json!({"height":720}))
+        ]});
+        let selection = select(&parse_web_preview(url, &info("0", "1")).unwrap(), 0);
+        assert_eq!((selection.format_id.as_str(), selection.quality.as_str()), ("1", "720p"));
+        let reordered = info("1", "0");
+        let preview = parse_web_preview(url, &reordered).unwrap();
+        assert_eq!(resolve(&reordered, &preview, &selection, true).unwrap().0.format_id, "0");
     }
 
     #[test]

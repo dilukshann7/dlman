@@ -174,23 +174,43 @@ fn cookie_text(cookies: &[YoutubeSessionCookie]) -> Result<String, DlmanError> {
     Ok(text)
 }
 
+/// A temporary file only this user can read. It is deleted when dropped.
+fn private_file(prefix: &str, content: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new().prefix(prefix).tempfile()?;
+    #[cfg(windows)]
+    protect_windows_file(file.path())?;
+    // tempfile creates Unix files with mode 0600; Windows ACLs are restricted before writing.
+    file.write_all(content)?;
+    file.flush()?;
+    Ok(file)
+}
+
+/// Extracted video data for the download step. Its addresses are signed and it can
+/// contain cookies, so it is protected like a browser session.
+pub(super) struct InfoFile(tempfile::NamedTempFile);
+
+impl InfoFile {
+    pub fn create(info: &serde_json::Value) -> Result<Self, DlmanError> {
+        private_file("dlman-video-", info.to_string().as_bytes())
+            .map(Self)
+            .map_err(|_| media_error("Cannot prepare the video data for downloading."))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
 pub(super) struct CookieFile(tempfile::NamedTempFile);
 
 impl CookieFile {
     pub fn create(session: &BrowserSession) -> Result<Self, DlmanError> {
-        let failure =
-            || media_error("Cannot prepare a protected YouTube session. Verify the video again.");
         let text = cookie_text(&session.cookies)?;
-        let mut file = tempfile::Builder::new()
-            .prefix("dlman-youtube-")
-            .tempfile()
-            .map_err(|_| failure())?;
-        #[cfg(windows)]
-        protect_windows_file(file.path()).map_err(|_| failure())?;
-        // tempfile creates Unix files with mode 0600; Windows ACLs are restricted before writing.
-        file.write_all(text.as_bytes()).map_err(|_| failure())?;
-        file.flush().map_err(|_| failure())?;
-        Ok(Self(file))
+        private_file("dlman-youtube-", text.as_bytes())
+            .map(Self)
+            .map_err(|_| {
+                media_error("Cannot prepare a protected YouTube session. Verify the video again.")
+            })
     }
 
     pub fn path(&self) -> &Path {
