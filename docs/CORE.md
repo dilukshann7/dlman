@@ -41,9 +41,10 @@ The `dlman-core` crate is the heart of DLMan. It handles all download operations
 - Post-completion actions (shutdown, sleep, hibernate, run command)
 
 ### Queue Scheduler (v1.5.0+)
-- Background scheduler checks every 30 seconds
+- Background scheduler checks every 30 seconds (desktop app only)
 - Automatically starts queues at scheduled time
-- Stops queues at scheduled stop time
+- Stops queues at scheduled stop time, also on the morning after a selected day
+- Makes up for a start or stop that was missed while the computer was asleep or the app closed
 - Respects day-of-week settings
 - Calculates countdown to next scheduled start
 
@@ -403,6 +404,13 @@ On restart:
 2. Check which segments are incomplete
 3. Resume from last saved position
 
+What was running is kept in `run-state.json` in the data directory: running
+queues, and downloads that were started outside of one. `DlmanCore::start_automation`
+continues these within the queue and global limits after a restart or a crash.
+Downloads that the user paused stay paused, and so do videos that need a browser
+session, which only lives in memory. The desktop app calls it at startup;
+`DlmanCore::new` alone starts nothing, so a short CLI command cannot start transfers.
+
 ## Queue Scheduler
 
 ### How It Works
@@ -410,17 +418,12 @@ On restart:
 The `QueueScheduler` runs as a background task, checking schedules every 30 seconds:
 
 ```rust
-pub struct QueueScheduler {
-    queue_manager: Arc<QueueManager>,
-    download_manager: Arc<DownloadManager>,
-}
-
 impl QueueScheduler {
-    pub fn start(self: Arc<Self>) {
+    pub async fn start(&self, core: DlmanCore) {
         tokio::spawn(async move {
             loop {
-                self.check_schedules().await;
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                interval.tick().await; // 30 seconds
+                check_schedules(&queue_manager, &core, now).await;
             }
         });
     }
@@ -434,15 +437,24 @@ Every 30 seconds:
     │
     ├─ For each queue with schedule.enabled = true:
     │   │
-    │   ├─ Is current day in schedule.days?
-    │   │   └─ No → Skip
+    │   ├─ Find the last start or stop up to now, for the days in schedule.days
     │   │
-    │   ├─ Is current time >= start_time?
-    │   │   └─ Yes → Start queue
+    │   ├─ Was it dealt with already? (kept across restarts)
+    │   │   └─ Yes → Skip, so a manual start or stop is respected
     │   │
-    │   └─ Is current time >= stop_time?
-    │       └─ Yes → Stop queue
+    │   ├─ Is it a start? → Start queue, if it has anything to download
+    │   │
+    │   └─ Is it a stop?  → Stop queue
 ```
+
+`schedule.days` are the days on which the queue starts. A stop time that is not
+later than the start time belongs to the following day: Mon-Fri, 22:00 to 06:00
+ends for the last time on Saturday morning. Without a start time they are the days
+of the stop.
+
+A queue starts late when its window is still open, for example because the computer
+woke up at 02:05. Without a stop time it starts up to four hours late. A new or
+changed schedule applies from the next start or stop.
 
 ### Time Until Next Start
 

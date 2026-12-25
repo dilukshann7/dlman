@@ -21,8 +21,11 @@ pub mod filename;
 pub mod media;
 pub mod checksum;
 mod queue;
+mod relocate;
 mod scheduler;
 mod storage;
+#[cfg(test)]
+mod service_tests;
 
 pub use engine::*;
 pub use error::*;
@@ -31,16 +34,22 @@ pub use scheduler::*;
 pub use storage::*;
 
 use dlman_types::{CoreEvent, Download, DownloadStatus, LinkInfo, Queue, QueueOptions, Settings, SiteCredential};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{broadcast, RwLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{info, debug};
 use uuid::Uuid;
+use queue::Advance;
+use storage::RunStateStore;
 
-/// User-Agent string used for all HTTP requests (shared constant).
-const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// User-Agent for requests without a browser's own (see `Download::user_agent`).
+#[cfg(target_os = "windows")]
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+#[cfg(target_os = "macos")]
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 
 /// Check if a URL points to an HLS/DASH streaming manifest.
 pub fn is_streaming_url(url: &str) -> bool {
@@ -49,15 +58,20 @@ pub fn is_streaming_url(url: &str) -> bool {
         || path.ends_with(".mpd") || path.contains(".mpd/")
 }
 
-/// Handle for an active HLS/DASH download task.
-/// Holds an abort handle so we can forcefully kill ALL in-flight HTTP requests.
-struct HlsTaskHandle {
-    /// Set to true to signal the task should stop.
-    cancel: Arc<AtomicBool>,
-    /// Abort handle for the management tokio task. Calling abort() immediately
-    /// cancels ALL child futures, including in-flight HTTP requests.
-    abort_handle: tokio::task::AbortHandle,
+/// What a caller already knows about a file it adds, so that adding it needs no
+/// request to the server.
+#[derive(Debug, Clone, Default)]
+pub struct KnownFile {
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+    pub final_url: Option<String>,
+    /// The page with the link, and the browser that opened it.
+    pub source_page_url: Option<String>,
+    pub user_agent: Option<String>,
 }
+
+/// How long adding a download may wait for the server to name the file.
+const NAME_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The main DLMan core instance
 #[derive(Clone)]
@@ -74,12 +88,16 @@ pub struct DlmanCore {
     settings: Arc<RwLock<Settings>>,
     /// Event broadcaster
     event_tx: broadcast::Sender<CoreEvent>,
-    /// Active HLS/DASH download tasks (keyed by download UUID).
-    /// Used for pause/cancel — abort_handle kills all in-flight segment requests.
-    hls_tasks: Arc<RwLock<HashMap<Uuid, HlsTaskHandle>>>,
     pub youtube: Arc<media::youtube::YoutubeService>,
     pub web_media: Arc<media::web::WebMediaService>,
     youtube_data_dir: PathBuf,
+    /// Asks the queues to use free transfer slots.
+    advance_tx: mpsc::UnboundedSender<Advance>,
+    /// Completed downloads whose file is being moved to another folder.
+    relocating: relocate::Relocating,
+    /// Held from choosing a free file name until it is saved, so that two
+    /// downloads added at the same time do not get the same one.
+    naming: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DlmanCore {
@@ -115,6 +133,17 @@ impl DlmanCore {
             tracing::warn!(%error, "Ignoring invalid proxy settings");
         }
         
+        // Whatever the last run left unfinished stays on record until
+        // start_automation continues it. Restoring resets Downloading to Paused,
+        // which would make a crash look like a pause by the user.
+        let run_state = RunStateStore::open(storage.clone()).await;
+        let cut_off = download_manager.db().downloading_ids().await?;
+        run_state.update(|state| {
+            state.interrupted.extend(cut_off);
+            state.interrupted.append(&mut state.requested);
+            state.interrupted_queues.append(&mut state.running);
+        }).await;
+
         // Restore downloads from database (resets Downloading → Paused for crash recovery)
         let downloads = download_manager.restore_downloads().await?;
         info!("Restored {} downloads from database", downloads.len());
@@ -125,10 +154,11 @@ impl DlmanCore {
         for queue in &queues {
             download_manager.budgets.set_queue(queue.id, queue.speed_limit).await;
         }
-        let queue_manager = Arc::new(QueueManager::new(queues, event_tx.clone()));
+        let queue_manager = Arc::new(QueueManager::new(queues, event_tx.clone()).with_state(run_state));
         
         // Initialize scheduler
-        let scheduler = Arc::new(QueueScheduler::new(queue_manager.clone(), event_tx.clone()));
+        let scheduler = Arc::new(QueueScheduler::new(queue_manager.clone()));
+        let (advance_tx, advance_rx) = mpsc::unbounded_channel();
         
         let core = Self {
             download_manager,
@@ -137,20 +167,40 @@ impl DlmanCore {
             storage: Arc::new(storage),
             settings: Arc::new(RwLock::new(settings)),
             event_tx,
-            hls_tasks: Arc::new(RwLock::new(HashMap::new())),
             youtube,
             web_media,
             youtube_data_dir: data_dir.clone(),
+            advance_tx,
+            relocating: Default::default(),
+            naming: Arc::default(),
         };
-        
-        // Start the scheduler background task
-        core.scheduler.start(core.clone()).await;
         
         // Start the queue auto-advance listener
         // This watches for download completions/failures and starts the next queued downloads
-        core.start_queue_advance_listener();
+        core.start_queue_advance_listener(advance_rx);
         
         Ok(core)
+    }
+
+    /// Follow the queue schedules, and continue what was running when the
+    /// application last closed or crashed, within the concurrency limits.
+    ///
+    /// For an application that stays open: a command that opens the same data
+    /// directory for a moment must not start transfers.
+    pub async fn start_automation(&self) {
+        let core = self.clone();
+        tokio::spawn(async move { core.remove_orphaned_stages().await });
+        // First, because a schedule may have stopped a queue in the meantime.
+        scheduler::check_schedules(&self.queue_manager, self, chrono::Local::now().naive_local()).await;
+        self.queue_manager.resume_interrupted(self).await;
+        self.scheduler.start(self.clone()).await;
+    }
+
+    /// Pause everything because the application exits. What was running is
+    /// recorded, so that [`Self::start_automation`] continues it.
+    pub async fn shutdown(&self) -> Result<(), DlmanError> {
+        self.scheduler.stop().await;
+        self.queue_manager.close(self).await
     }
     
     /// Subscribe to core events
@@ -178,45 +228,55 @@ impl DlmanCore {
         self.scheduler.start(self.clone()).await;
         // A completion event may have been rejected while installation held admission.
         // Refill still-running queues so an installer failure cannot strand their work.
-        for queue in self.queue_manager.get_all_queues().await {
-            if let Err(error) = self.queue_manager.try_start_next_downloads(self.clone(), queue.id).await {
-                tracing::warn!(%error, "Could not advance queue after installer failure");
+        self.advance_queues(Advance { queue: None, may_finish: true });
+    }
+
+    /// Have the queues use free transfer slots, in the background.
+    pub(crate) fn advance_queues(&self, reason: Advance) {
+        let _ = self.advance_tx.send(reason);
+    }
+
+    /// Wait until no worker of this download is left.
+    pub(crate) async fn wait_until_idle(&self, id: Uuid) {
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while self.download_manager.is_active(id).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }
+        }).await;
+    }
+
+    /// Advance the queues once a download's workers have given up its slot.
+    fn advance_after(&self, id: Uuid, queue: Option<Uuid>, may_finish: bool) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.wait_until_idle(id).await;
+            core.advance_queues(Advance { queue, may_finish });
+        });
     }
     
     /// Start a background listener that auto-advances queues when downloads complete/fail/cancel
-    fn start_queue_advance_listener(&self) {
+    fn start_queue_advance_listener(&self, mut requests: mpsc::UnboundedReceiver<Advance>) {
         let mut rx = self.event_tx.subscribe();
         let core = self.clone();
         
+        // Starting downloads can take a while, so it must not hold up the events.
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(CoreEvent::DownloadStatusChanged { id, status, .. }) => {
                         // When a download completes, fails, or is cancelled, try to start next in queue
                         if matches!(status, DownloadStatus::Completed | DownloadStatus::Failed | DownloadStatus::Cancelled) {
-                            // Look up the download's queue
-                            if let Ok(Some(download)) = core.download_manager.db().load_download(id).await {
-                                let queue_id = download.queue_id;
-                                info!("Download {} finished with status {:?}, checking queue {} for next downloads", 
-                                      id, status, queue_id);
-                                if let Err(e) = core.queue_manager.try_start_next_downloads(core.clone(), queue_id).await {
-                                    tracing::warn!("Failed to auto-advance queue {}: {}", queue_id, e);
-                                }
-                                // The freed slot may be the global one other queues wait for.
-                                for queue in core.queue_manager.get_all_queues().await {
-                                    if queue.id != queue_id && core.queue_manager.is_running(queue.id).await {
-                                        if let Err(e) = core.queue_manager.try_start_next_downloads(core.clone(), queue.id).await {
-                                            tracing::warn!("Failed to auto-advance queue {}: {}", queue.id, e);
-                                        }
-                                    }
-                                }
-                            }
+                            // Look up the download's queue (it may be deleted by now)
+                            let queue_id = core.get_download(id).await.ok().map(|download| download.queue_id);
+                            info!("Download {} finished with status {:?}, checking queue {:?} for next downloads", 
+                                  id, status, queue_id);
+                            core.advance_after(id, queue_id, true);
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("Queue advance listener lagged by {} messages", n);
+                        // The end of any download may be among them.
+                        core.advance_queues(Advance { queue: None, may_finish: true });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         info!("Event channel closed, stopping queue advance listener");
@@ -224,6 +284,18 @@ impl DlmanCore {
                     }
                     _ => {} // Ignore other events
                 }
+            }
+        });
+
+        let core = self.clone();
+        tokio::spawn(async move {
+            while let Some(first) = requests.recv().await {
+                // Many downloads ending at once need a single pass.
+                let mut reasons = vec![first];
+                while let Ok(next) = requests.try_recv() {
+                    reasons.push(next);
+                }
+                core.queue_manager.advance(&core, &reasons).await;
             }
         });
     }
@@ -305,6 +377,22 @@ impl DlmanCore {
         cookies: Option<String>,
         auto_start: bool,
     ) -> Result<Download, DlmanError> {
+        self.add_known_download(url, destination, queue_id, category_id, cookies, KnownFile::default(), auto_start).await
+    }
+
+    /// Like [`Self::add_download`], for a file whose name or size the caller
+    /// knows already. With a usable name the server is not asked for one.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_known_download(
+        &self,
+        url: &str,
+        destination: PathBuf,
+        queue_id: Uuid,
+        category_id: Option<Uuid>,
+        cookies: Option<String>,
+        known: KnownFile,
+        auto_start: bool,
+    ) -> Result<Download, DlmanError> {
         if media::youtube::is_youtube_host(url) {
             return Err(DlmanError::InvalidOperation("Inspect this YouTube video and select a format first.".into()));
         }
@@ -312,28 +400,40 @@ impl DlmanCore {
         if is_streaming_url(url) {
             info!("[add_download] Intercepted streaming URL → HLS pipeline");
             let context = cookies.map(|cookies| media::web::WebMediaContext {
-                url: url.into(), referrer: None, user_agent: None,
+                url: url.into(), referrer: known.source_page_url,
+                user_agent: known.user_agent.filter(|value| refresh::valid_user_agent(value)),
                 cookies: vec![], cookie_header: Some(cookies),
             });
-            return self.add_web_stream_download(url, destination, queue_id, category_id, None, context, auto_start).await;
+            // The video's container decides about the extension.
+            let name = known.filename.as_deref().map(|name| crate::filename::split_stem_ext(name).0.to_string());
+            return self.add_web_stream_download(url, destination, queue_id, category_id, name, context, auto_start).await;
         }
 
         // Validate URL
         let parsed_url = url::Url::parse(url)
             .map_err(|_| DlmanError::InvalidUrl(url.to_string()))?;
 
-        // Start from the URL's own path segment.
-        let mut filename = crate::filename::filename_from_url(&parsed_url)
+        // A known name may come from a server or from typing, so clean it up.
+        let known_name = known.filename.as_deref().and_then(crate::filename::sanitize_filename);
+        let name_is_known = known_name.is_some();
+        // Otherwise start from the URL's own path segment.
+        let mut filename = known_name
+            .or_else(|| crate::filename::filename_from_url(&parsed_url))
             .unwrap_or_else(|| crate::filename::DEFAULT_FILENAME.to_string());
 
         // A segment with no extension means the URL is not naming the file —
         // `codeload.github.com/owner/repo/zip/refs/heads/main` is `main`, while
         // the server's Content-Disposition says `repo-main.zip`. Ask before
-        // committing to a name; the probe also covers Content-Type. Callers that
-        // already know the name (the New Download dialog) overwrite it anyway,
-        // so this only costs a request on the path that would otherwise be wrong.
-        if crate::filename::split_stem_ext(&filename).1.is_none() {
-            match self.download_manager.probe_url(&parsed_url).await {
+        // committing to a name; the probe also covers Content-Type. A server
+        // that does not answer soon must not hold up the download, though.
+        if !name_is_known && crate::filename::split_stem_ext(&filename).1.is_none() {
+            let probe = tokio::time::timeout(NAME_PATIENCE, self.download_manager.probe_url(&parsed_url)).await
+                .unwrap_or_else(|_| Err(DlmanError::Unknown("the server did not answer in time".into())));
+            match probe {
+                // The probe does not send the cookies, so for a download that
+                // needs them a page is most likely the login page.
+                Ok(probed) if cookies.is_some()
+                    && probed.content_type.as_deref().is_some_and(|kind| kind.starts_with("text/html")) => {}
                 Ok(probed) if !probed.filename.trim().is_empty() => {
                     if probed.filename != filename {
                         info!(
@@ -349,24 +449,28 @@ impl DlmanCore {
                     // URL-derived name, exactly as before.
                     debug!(
                         "[add_download] Could not probe '{}' for a better filename ({}), keeping '{}'",
-                        url, e, filename
+                        refresh::display_url(url), e, filename
                     );
                 }
             }
         }
 
+        let naming = self.naming.lock().await;
         let unique_filename =
             Self::get_unique_filename(&destination, &filename, self.download_manager.db(), None).await;
 
         let mut download = Download::new(url.to_string(), destination, queue_id);
         download.category_id = category_id;
         download.filename = unique_filename;
-        download.size = None;
-        download.final_url = None;
+        download.size = known.size;
+        download.final_url = known.final_url;
+        download.source_page_url = known.source_page_url.filter(|url| refresh::http_url(url).is_ok());
+        download.user_agent = known.user_agent.filter(|value| refresh::valid_user_agent(value));
         download.status = DownloadStatus::Queued;
         download.cookies = cookies;
 
         self.download_manager.db().upsert_download(&download).await?;
+        drop(naming);
         self.emit(CoreEvent::DownloadAdded { download: download.clone() });
 
         if auto_start {
@@ -405,40 +509,23 @@ impl DlmanCore {
         self.download_manager.db().load_all_downloads().await
     }
     
-    /// Pause a download (works for both regular and HLS/DASH downloads)
+    /// Pause a download (works for both regular and HLS/DASH downloads).
+    /// Its slot goes to the next download that waits for one.
     pub async fn pause_download(&self, id: Uuid) -> Result<(), DlmanError> {
+        let queue = self.get_download(id).await?.queue_id;
+        self.queue_manager.forget(id).await;
+        self.queue_manager.pause_one(self, id).await?;
+        self.advance_after(id, Some(queue), false);
+        Ok(())
+    }
+
+    /// Pause without giving the slot to another download: for a whole queue,
+    /// for everything, or for an exit.
+    pub(crate) async fn pause_transfer(&self, id: Uuid) -> Result<(), DlmanError> {
+        let _stopping = self.queue_manager.mark_stopping(id);
         let download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
+        if is_media(&download) {
             return self.stop_youtube(id, DownloadStatus::Paused).await;
-        }
-        // Check if this is an active HLS streaming download
-        if let Some(task) = self.hls_tasks.write().await.remove(&id) {
-            // 1. Signal the cancel flag (cooperative)
-            task.cancel.store(true, Ordering::Release);
-            // 2. Abort the tokio task — forcefully kills ALL in-flight HTTP requests
-            task.abort_handle.abort();
-            info!("Paused HLS download {} — aborted all segment tasks", id);
-            // 3. Update DB status
-            self.download_manager.db().update_download_status(id, DownloadStatus::Paused, None).await?;
-            self.emit(CoreEvent::DownloadStatusChanged {
-                id,
-                status: DownloadStatus::Paused,
-                error: None,
-            });
-            return Ok(());
-        }
-        // Not an active HLS task — might be a paused HLS download or regular download.
-        if let Ok(dl) = self.get_download(id).await {
-            if is_streaming_url(&dl.url) {
-                // Already paused or no active task — just ensure DB is Paused
-                self.download_manager.db().update_download_status(id, DownloadStatus::Paused, None).await?;
-                self.emit(CoreEvent::DownloadStatusChanged {
-                    id,
-                    status: DownloadStatus::Paused,
-                    error: None,
-                });
-                return Ok(());
-            }
         }
         // Regular download — delegate to manager
         self.download_manager.pause(id).await?;
@@ -450,36 +537,27 @@ impl DlmanCore {
         self.resume_download_with(id, None).await
     }
 
+    /// Start these downloads as soon as the queue and global limits leave room;
+    /// the others wait their turn. Returns those that cannot start.
+    pub async fn start_within_limits(&self, ids: &[Uuid]) -> Vec<(Uuid, DlmanError)> {
+        self.queue_manager.start_when_free(self, ids).await
+    }
+
     /// Resume a download, optionally overriding the connection count for this
     /// run (clamped to the supported range).
     pub async fn resume_download_with(&self, id: Uuid, connections: Option<u32>) -> Result<(), DlmanError> {
+        self.start_transfer(id, connections).await?;
+        // It runs, so there is nothing left to wait for or to continue.
+        self.queue_manager.forget(id).await;
+        Ok(())
+    }
+
+    async fn start_transfer(&self, id: Uuid, connections: Option<u32>) -> Result<(), DlmanError> {
         let download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
+        if is_media(&download) {
             return self.start_youtube(id).await;
         }
 
-        // ── Streaming URL guard ─────────────────────────────────────────
-        if is_streaming_url(&download.url) {
-            if self.hls_tasks.read().await.contains_key(&id) {
-                debug!("[resume] HLS {} already active, skipping", id);
-                return Ok(());
-            }
-
-            info!("[resume] Routing streaming download to HLS pipeline");
-            let _dl = self.download_hls_stream_with_id(
-                Some(id),
-                &download.url,
-                None,
-                Some(download.filename.clone()),
-                None, // page_title lost on resume, but filename is already set
-                download.cookies.clone(),
-                None,
-                true, // auto_start: resume always starts immediately
-            ).await?;
-            return Ok(());
-        }
-        // ── End streaming guard ─────────────────────────────────────────
-        
         // Get queue for speed limit lookup
         let queue = self.queue_manager.get_queue(download.queue_id).await;
         let effective_speed_limit = download.speed_limit
@@ -498,11 +576,11 @@ impl DlmanCore {
             id, effective_speed_limit, segment_count, max_retries
         );
         
-        // Look up saved credentials for this URL
-        let credentials = self.find_credentials_for_download(&download.url).await;
+        // The manager looks up the credentials for the URL itself
+        self.note_credential_use(&download.url);
         
         // Note: manager.resume() already emits DownloadStatusChanged event
-        self.download_manager.resume(id, effective_speed_limit, segment_count, max_retries, retry_delay_secs, credentials).await?;
+        self.download_manager.resume(id, effective_speed_limit, segment_count, max_retries, retry_delay_secs, None).await?;
         
         Ok(())
     }
@@ -510,36 +588,12 @@ impl DlmanCore {
     /// Cancel a download (works for both regular and HLS/DASH downloads)
     pub async fn cancel_download(&self, id: Uuid) -> Result<(), DlmanError> {
         let download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
+        self.queue_manager.forget(id).await;
+        if is_media(&download) {
+            // A queue that is just starting it would overlook this.
+            let _held = self.queue_manager.hold_starts().await;
             return self.stop_youtube(id, DownloadStatus::Cancelled).await;
         }
-        // Check if there's an active HLS task — abort it forcefully
-        if let Some(task) = self.hls_tasks.write().await.remove(&id) {
-            task.cancel.store(true, Ordering::Release);
-            task.abort_handle.abort();
-            info!("Cancelled HLS download {} — aborted all segment tasks", id);
-            self.download_manager.db().update_download_status(id, DownloadStatus::Cancelled, None).await?;
-            self.emit(CoreEvent::DownloadStatusChanged {
-                id,
-                status: DownloadStatus::Cancelled,
-                error: None,
-            });
-            return Ok(());
-        }
-
-        // No active task — might be paused. Check if it's a streaming URL.
-        if let Ok(dl) = self.get_download(id).await {
-            if is_streaming_url(&dl.url) {
-                self.download_manager.db().update_download_status(id, DownloadStatus::Cancelled, None).await?;
-                self.emit(CoreEvent::DownloadStatusChanged {
-                    id,
-                    status: DownloadStatus::Cancelled,
-                    error: None,
-                });
-                return Ok(());
-            }
-        }
-
         // Regular download — delegate to manager
         self.download_manager.cancel(id).await?;
         Ok(())
@@ -548,29 +602,27 @@ impl DlmanCore {
     /// Retry a failed download
     /// This continues from existing progress when possible, rather than starting over
     pub async fn retry_download(&self, id: Uuid) -> Result<(), DlmanError> {
+        use DownloadStatus::{Cancelled, Downloading, Failed, Queued};
+        // The workers of a transfer that has just ended may still be stopping.
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while self.download_manager.is_active(id).await
+                && self.get_download(id).await.is_ok_and(|d| matches!(d.status, Failed | Cancelled))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
         let operation = self.download_manager.edit_guard(id).await?;
         let mut download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
+        self.queue_manager.forget(id).await;
+        if matches!(download.status, Downloading | Queued) && self.download_manager.is_active(id).await {
+            // It runs already. Resetting its record would lose its progress.
+            return Ok(());
+        }
+        if is_media(&download) {
+            drop(operation);
             return self.start_youtube(id).await;
         }
 
-        // ── Streaming URL guard ─────────────────────────────────────────
-        if is_streaming_url(&download.url) {
-            info!("[retry] Routing streaming download to HLS pipeline");
-            let _dl = self.download_hls_stream_with_id(
-                Some(id),
-                &download.url,
-                None,
-                Some(download.filename.clone()),
-                None,
-                download.cookies.clone(),
-                None,
-                true, // auto_start: retries always start immediately
-            ).await?;
-            return Ok(());
-        }
-        // ────────────────────────────────────────────────────────────────
-        
         // Check if we can resume from existing segments
         let has_usable_segments = !download.segments.is_empty() 
             && download.segments.iter().any(|s| s.downloaded > 0);
@@ -610,14 +662,14 @@ impl DlmanCore {
         
         // Start immediately
         drop(operation);
-        let credentials = self.find_credentials_for_download(&download.url).await;
+        self.note_credential_use(&download.url);
         self.download_manager.start(
             download,
             effective_limit,
             segment_count,
             max_retries,
             retry_delay,
-            credentials,
+            None,
         ).await?;
         
         Ok(())
@@ -626,12 +678,17 @@ impl DlmanCore {
     /// Delete a download
     pub async fn delete_download(&self, id: Uuid, delete_file: bool) -> Result<(), DlmanError> {
         let download = self.get_download(id).await?;
-        if (download.youtube.is_some() || download.web_media.is_some()) || media::youtube::is_youtube_host(&download.url) {
+        // The file is neither here nor there while it is being moved.
+        let _relocating = self.relocating.claim(id)?;
+        self.queue_manager.forget(id).await;
+        if is_media(&download) {
+            // Nor may a queue start it before its record is gone.
+            let _held = self.queue_manager.hold_starts().await;
             self.stop_youtube(id, DownloadStatus::Cancelled).await?;
             let download = self.get_download(id).await?;
-            // Keep incomplete media staging recoverable; removing a history row never
-            // silently discards its retained partial transfer.
             self.download_manager.db().delete_download(id).await?;
+            // Nothing can continue the partial transfer any more.
+            self.remove_media_files(&download).await;
             if delete_file && download.status == DownloadStatus::Completed {
                 let path = download.destination.join(&download.filename);
                 if path.is_file() { tokio::fs::remove_file(path).await?; }
@@ -651,14 +708,10 @@ impl DlmanCore {
     ) -> Result<(), DlmanError> {
         // Get download to find its queue
         let download = self.get_download(id).await?;
-        if download.youtube.is_some() || download.web_media.is_some() {
-            let active = download.status == DownloadStatus::Downloading;
-            if active { self.stop_youtube(id, DownloadStatus::Paused).await?; }
-            let mut download = self.get_download(id).await?;
-            download.speed_limit = speed_limit;
-            self.download_manager.db().upsert_download(&download).await?;
-            self.emit(CoreEvent::DownloadUpdated { download });
-            if active { self.start_youtube(id).await?; }
+        if is_media(&download) {
+            self.download_manager.db().update_download_speed_limit(id, speed_limit).await?;
+            self.emit(CoreEvent::DownloadUpdated { download: self.get_download(id).await? });
+            self.refresh_media_limits(Some(id)).await;
             return Ok(());
         }
         
@@ -700,6 +753,9 @@ impl DlmanCore {
     /// Create a new queue
     pub async fn create_queue(&self, name: &str, options: QueueOptions) -> Result<Queue, DlmanError> {
         let queue = self.queue_manager.create_queue(name, options).await?;
+        if queue.schedule.is_some() {
+            self.follow_schedule_from_now(queue.id).await;
+        }
         self.storage.save_queue(&queue).await?;
         self.download_manager.budgets.set_queue(queue.id, queue.speed_limit).await;
         Ok(queue)
@@ -707,16 +763,14 @@ impl DlmanCore {
     
     /// Update a queue
     pub async fn update_queue(&self, id: Uuid, options: QueueOptions) -> Result<Queue, DlmanError> {
+        let previous = self.queue_manager.get_queue(id).await;
         let queue = self.queue_manager.update_queue(id, options).await?;
-        self.download_manager.budgets.set_queue(id, queue.speed_limit).await;
-        for download in self.get_all_downloads().await? {
-            if download.queue_id == id && (download.youtube.is_some() || download.web_media.is_some()) && download.speed_limit.is_none()
-                && download.status == DownloadStatus::Downloading {
-                self.stop_youtube(download.id, DownloadStatus::Paused).await?;
-                self.start_youtube(download.id).await?;
-            }
+        if previous.as_ref().map_or(true, |previous| previous.schedule != queue.schedule) {
+            self.follow_schedule_from_now(id).await;
         }
+        self.download_manager.budgets.set_queue(id, queue.speed_limit).await;
         self.storage.save_queue(&queue).await?;
+        self.refresh_media_limits(None).await;
         
         // Update speed limits for all active downloads in this queue that use queue limit
         let downloads = self.download_manager.db().get_downloads_by_queue(id).await?;
@@ -733,27 +787,33 @@ impl DlmanCore {
             }
         }
         
-        // If the queue is running, try to fill any newly available slots
+        // Try to fill any newly available slots
         // (e.g., user increased max_concurrent from 2 to 4)
-        if self.queue_manager.is_running(id).await {
-            if let Err(e) = self.queue_manager.try_start_next_downloads(self.clone(), id).await {
-                tracing::warn!("Failed to auto-advance queue after update: {}", e);
-            }
-        }
+        self.advance_queues(Advance { queue: Some(id), may_finish: false });
         
         Ok(queue)
     }
     
+    /// A new or changed schedule applies to the starts and stops after the
+    /// change, and to one in the minute in which it is made.
+    async fn follow_schedule_from_now(&self, queue: Uuid) {
+        let since = chrono::Local::now().naive_local() - chrono::Duration::minutes(1);
+        self.queue_manager.state.update(|state| state.schedules.insert(queue, since)).await;
+    }
+
     /// The queue's stored post-action, once every one of its downloads has
-    /// finished (completed or failed). `None` while work remains.
+    /// finished (completed, failed or cancelled). `None` while work remains.
     ///
     /// The action is read from saved configuration so a caller can only trigger
     /// what the user configured, and only when the queue is really done.
     pub async fn finished_queue_action(&self, id: Uuid) -> Result<Option<dlman_types::PostAction>, DlmanError> {
         let queue = self.queue_manager.get_queue(id).await.ok_or(DlmanError::NotFound(id))?;
         let downloads = self.download_manager.db().get_downloads_by_queue(id).await?;
-        let finished = !downloads.is_empty()
-            && downloads.iter().all(|d| matches!(d.status, DownloadStatus::Completed | DownloadStatus::Failed));
+        // Cancelled downloads do not come back, but a queue with nothing else
+        // in it did not finish any work.
+        let is_done = |d: &Download| matches!(d.status, DownloadStatus::Completed | DownloadStatus::Failed);
+        let finished = downloads.iter().any(is_done)
+            && downloads.iter().all(|d| is_done(d) || d.status == DownloadStatus::Cancelled);
         Ok(finished.then_some(queue.post_action))
     }
 
@@ -801,19 +861,48 @@ impl DlmanCore {
             ));
         }
         
-        // Move downloads to default queue
+        // Move downloads to default queue, unless one of them cannot be moved
+        // now: then nothing changes, rather than leaving a half-empty queue.
         let downloads = self.download_manager.db().get_downloads_by_queue(id).await?;
-        for mut download in downloads {
-            let _operation = self.download_manager.edit_guard(download.id).await?;
-            download = self.get_download(download.id).await?;
-            self.download_manager.db().update_download_queue(download.id, Uuid::nil(), false).await?;
+        for download in &downloads {
+            drop(self.download_manager.edit_guard(download.id).await?);
+        }
+        for download in &downloads {
+            self.move_to_queue(download.id, Uuid::nil(), false).await?;
         }
         
         // Delete queue
         self.queue_manager.delete_queue(id).await?;
+        self.download_manager.budgets.set_queue(id, None).await;
         self.storage.delete_queue(id).await?;
+        self.advance_queues(Advance { queue: Some(Uuid::nil()), may_finish: false });
         
         Ok(())
+    }
+
+    /// Give one download, and its running transfer, to another queue.
+    async fn move_to_queue(&self, id: Uuid, queue_id: Uuid, clear_speed: bool) -> Result<(), DlmanError> {
+        let operation = self.download_manager.edit_guard(id).await?;
+        self.download_manager.db().update_download_queue(id, queue_id, clear_speed).await?;
+        drop(operation);
+
+        let download = self.get_download(id).await?;
+        let limit = self.effective_speed_limit(&download).await;
+        self.emit(CoreEvent::DownloadUpdated { download: download.clone() });
+        if is_media(&download) {
+            self.refresh_media_limits(Some(id)).await;
+        } else if self.download_manager.is_active(id).await {
+            self.download_manager.update_speed_limit_with_effective(id, download.speed_limit, limit).await?;
+        }
+        Ok(())
+    }
+
+    /// The download's own speed limit or else its queue's.
+    async fn effective_speed_limit(&self, download: &Download) -> Option<u64> {
+        match download.speed_limit {
+            Some(limit) => Some(limit),
+            None => self.queue_manager.get_queue(download.queue_id).await.and_then(|queue| queue.speed_limit),
+        }
     }
     
     /// Start a queue
@@ -823,17 +912,12 @@ impl DlmanCore {
     
     /// Stop a queue
     pub async fn stop_queue(&self, id: Uuid) -> Result<(), DlmanError> {
-        self.queue_manager.stop_queue(id).await?;
-        
-        // Pause all downloads in this queue
-        let downloads = self.download_manager.db().get_downloads_by_queue(id).await?;
-        for download in downloads {
-            if download.status == DownloadStatus::Downloading {
-                self.pause_download(download.id).await?;
-            }
-        }
-        
-        Ok(())
+        self.queue_manager.stop_queue_and_downloads(self, id).await
+    }
+
+    /// Whether a queue is running, which includes one that waits for a slot.
+    pub async fn is_queue_running(&self, id: Uuid) -> bool {
+        self.queue_manager.is_running(id).await
     }
     
     /// Get time until next scheduled start for a queue (in seconds)
@@ -878,50 +962,34 @@ impl DlmanCore {
         results
     }
     
-    /// Move downloads to a different queue
+    /// Move downloads to a different queue. Each one that moved is announced
+    /// with a `DownloadUpdated` event; one that cannot be moved does not keep
+    /// the others back, and is reported once those are done.
     pub async fn move_downloads(&self, ids: Vec<Uuid>, queue_id: Uuid) -> Result<(), DlmanError> {
         // Verify queue exists
         if self.queue_manager.get_queue(queue_id).await.is_none() {
             return Err(DlmanError::NotFound(queue_id));
         }
         
-        // Get new queue speed limit
-        let new_queue_limit = self.queue_manager.get_queue(queue_id).await
-            .and_then(|q| q.speed_limit);
-        
-        // Update downloads
+        let mut result = Ok(());
         for id in ids {
-            let operation = self.download_manager.edit_guard(id).await?;
-            let download = self.get_download(id).await?;
-            let restart_youtube = (download.youtube.is_some() || download.web_media.is_some()) && download.status == DownloadStatus::Downloading;
-            if restart_youtube {
-                self.stop_youtube(id, DownloadStatus::Paused).await?;
-            }
             // Clear the download's speed limit override so it uses the new queue's limit
-            self.download_manager.db().update_download_queue(id, queue_id, true).await?;
-            
-            drop(operation);
-            // YouTube's rate is a process argument; restart against the same stage.
-            if restart_youtube { self.start_youtube(id).await?; }
-            // Update speed limit if download is active
-            if self.download_manager.is_active(id).await {
-                self.download_manager.update_speed_limit_with_effective(
-                    id,
-                    None,  // Use queue limit
-                    new_queue_limit,
-                ).await?;
+            if let Err(error) = self.move_to_queue(id, queue_id, true).await {
+                tracing::warn!("Failed to move download {}: {}", id, error);
+                result = Err(error);
             }
         }
         
-        Ok(())
+        // The new queue may be running and have room for them.
+        self.advance_queues(Advance { queue: Some(queue_id), may_finish: false });
+        result
     }
     
     /// Pause all downloads
     pub async fn pause_all_downloads(&self) -> Result<(), DlmanError> {
-        for download in self.get_all_downloads().await? {
-            if download.status == DownloadStatus::Downloading { self.pause_download(download.id).await?; }
-        }
-        Ok(())
+        self.queue_manager.forget_requests().await;
+        let downloads = self.get_all_downloads().await?;
+        self.queue_manager.pause_together(self, downloads).await
     }
     
     // ========================================================================
@@ -950,27 +1018,20 @@ impl DlmanCore {
         self.download_manager.db().delete_credential(id).await
     }
     
-    /// Find matching credentials for a download URL and return (username, password) if found
-    async fn find_credentials_for_download(&self, url: &str) -> Option<(String, String)> {
-        match self.download_manager.db().find_credentials_for_url(url).await {
-            Ok(creds) => {
-                if let Some(cred) = creds.first() {
-                    // Touch last_used_at in background
-                    let db = self.download_manager.db().clone();
-                    let cred_id = cred.id;
-                    tokio::spawn(async move {
-                        let _ = db.touch_credential(cred_id).await;
-                    });
-                    Some((cred.username.clone(), cred.password.clone()))
-                } else {
-                    None
+    /// Record, in the background, the use of the saved credentials for a URL
+    fn note_credential_use(&self, url: &str) {
+        let db = self.download_manager.db().clone();
+        let url = url.to_string();
+        tokio::spawn(async move {
+            match db.find_credentials_for_url(&url).await {
+                Ok(creds) => {
+                    if let Some(cred) = creds.iter().find(|cred| cred.enabled) {
+                        let _ = db.touch_credential(cred.id).await;
+                    }
                 }
+                Err(e) => tracing::warn!("Failed to look up credentials for URL: {}", e),
             }
-            Err(e) => {
-                tracing::warn!("Failed to look up credentials for URL: {}", e);
-                None
-            }
-        }
+        });
     }
     
     // ========================================================================
@@ -994,7 +1055,18 @@ impl DlmanCore {
         // Running downloads pick up a new global limit from their next chunk.
         self.download_manager.budgets.set_global(settings.global_speed_limit).await;
         // Update in-memory cache
-        *self.settings.write().await = settings;
+        let limit = settings.max_concurrent_downloads;
+        let global_limit = settings.global_speed_limit;
+        let previous = std::mem::replace(&mut *self.settings.write().await, settings);
+        if previous.global_speed_limit != global_limit {
+            // Videos follow it by continuing in a new process, which takes a while.
+            let core = self.clone();
+            tokio::spawn(async move { core.refresh_media_limits(None).await });
+        }
+        // A higher limit has room for waiting downloads.
+        if previous.max_concurrent_downloads != limit {
+            self.advance_queues(Advance { queue: None, may_finish: false });
+        }
         Ok(())
     }
     
@@ -1020,7 +1092,9 @@ impl DlmanCore {
         // Both protocols now use the verified media tools, including DASH audio merging.
         let _ = (variant_index, page_title);
         let settings = self.get_settings().await;
-        let context = Some(media::web::WebMediaContext {
+        // Without browser data there is nothing to remember, and a download that
+        // depends on nothing can continue after a restart.
+        let context = (referrer.is_some() || cookies.is_some()).then(|| media::web::WebMediaContext {
             url: master_url.into(), referrer, user_agent: None,
             cookies: vec![], cookie_header: cookies,
         });
@@ -1028,646 +1102,20 @@ impl DlmanCore {
             Uuid::nil(), None, filename, context, auto_start).await
     }
 
-    /// Core HLS/DASH download implementation.
-    ///
-    /// When `reuse_id` is `Some(uuid)`, the existing download record is reused
-    /// (for resume/retry). When `None`, a new record is created.
-    /// When `auto_start` is false, returns after creating the record with
-    /// `Queued` status — no segments are downloaded.
-    async fn download_hls_stream_with_id(
-        &self,
-        reuse_id: Option<Uuid>,
-        master_url: &str,
-        variant_index: Option<usize>,
-        filename: Option<String>,
-        page_title: Option<String>,
-        cookies: Option<String>,
-        referrer: Option<String>,
-        auto_start: bool,
-    ) -> Result<Download, DlmanError> {
-        use crate::media::MediaResolver;
-        use dlman_types::MediaProtocol;
-        let transfer = Arc::new(self.download_manager.admission.enter()?);
-
-        // Filter out manifest-like filenames — they're not meaningful names.
-        // The extension often sends the manifest filename ("master.m3u8") which is useless.
-        // Also filter old bad filenames like "master.ts" from DB records.
-        let filename = filename.and_then(|f| {
-            let lower = f.to_lowercase();
-            let stem = lower
-                .trim_end_matches(".ts")
-                .trim_end_matches(".mp4")
-                .trim_end_matches(".m3u8")
-                .trim_end_matches(".mpd");
-            if lower.ends_with(".m3u8") || lower.ends_with(".mpd")
-                || stem == "master" || stem == "index" || stem == "playlist"
-                || stem == "video" || stem.is_empty()
-            {
-                None
-            } else {
-                Some(f)
-            }
-        });
-
-        // 1. Build a DetectedMedia struct so the resolver can work
-        let detected = dlman_types::DetectedMedia {
-            id: Uuid::new_v4().to_string(),
-            page_url: referrer.clone().unwrap_or_default(),
-            page_title: page_title.clone(),
-            master_url: master_url.to_string(),
-            protocol: MediaProtocol::Hls,
-            variants: vec![],
-            mime_type: Some("application/vnd.apple.mpegurl".to_string()),
-            filename: filename.clone(),
-            duration: None,
-            thumbnail: None,
-            cookies: cookies.clone(),
-            referrer: referrer.clone(),
-        };
-
-        // 2. Resolve variants from the m3u8
-        // The engine's client carries the user's proxy settings.
-        let http_client = self.download_manager.http_client();
-        let resolver = MediaResolver::new(http_client.clone());
-        let variants = resolver.resolve(&detected).await?;
-
-        if variants.is_empty() {
-            return Err(DlmanError::InvalidOperation(
-                "No variants found in HLS stream".to_string(),
-            ));
-        }
-
-        // Pick the requested variant (or best quality = index 0)
-        let chosen = if let Some(idx) = variant_index {
-            variants.get(idx).unwrap_or(&variants[0])
-        } else {
-            &variants[0]
-        };
-
-        info!(
-            "[HLS] {} variants, chose: {}",
-            variants.len(),
-            chosen.label,
-        );
-
-        // 3. Get segment URLs for the chosen variant
-        let segment_urls = resolver.get_segments(&detected, chosen).await?;
-
-        if segment_urls.is_empty() {
-            return Err(DlmanError::InvalidOperation(
-                "No segments found in HLS media playlist".to_string(),
-            ));
-        }
-
-        info!("[HLS] {} segments to download", segment_urls.len());
-
-        // 4. Determine output filename — prefer provided filename > page_title > URL-derived
-        // Build a quality suffix from the chosen variant label (e.g. " [720p]")
-        let quality_suffix = if !chosen.label.is_empty()
-            && chosen.label.to_lowercase() != "default"
-            && chosen.label.to_lowercase() != "unknown"
-        {
-            format!(" [{}]", chosen.label)
-        } else {
-            String::new()
-        };
-
-        let out_filename = filename.unwrap_or_else(|| {
-            if let Some(ref title) = page_title {
-                // Sanitize page title: remove illegal filename characters
-                let sanitized: String = title
-                    .chars()
-                    .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
-                    .collect();
-                let sanitized = sanitized.trim().to_string();
-                if !sanitized.is_empty() && sanitized.len() <= 200 {
-                    return format!("{}{}.ts", sanitized, quality_suffix);
-                }
-            }
-            // Fallback: derive a meaningful name from the URL path
-            // e.g. https://cdn.example.com/hls/.../720P_4000K_12345.mp4/master.m3u8
-            //   → walk backwards through path segments to find something meaningful
-            if let Ok(u) = url::Url::parse(master_url) {
-                if let Some(segments) = u.path_segments() {
-                    let parts: Vec<&str> = segments.collect();
-                    // Walk backwards: skip manifest names like "master.m3u8", "index.m3u8"
-                    for &seg in parts.iter().rev() {
-                        let lower = seg.to_lowercase();
-                        if lower.ends_with(".m3u8") || lower.ends_with(".mpd")
-                            || lower == "hls" || lower == "dash" || seg.is_empty()
-                        {
-                            continue;
-                        }
-                        // Found a non-manifest segment — use it
-                        let name = seg.to_string();
-                        if name.ends_with(".mp4") || name.ends_with(".ts") {
-                            return name;
-                        }
-                        return format!("{}.ts", name);
-                    }
-                }
-            }
-            "video.ts".to_string()
-        });
-
-        // Ensure .ts extension for concatenated HLS segments
-        let out_filename = if !out_filename.ends_with(".ts") && !out_filename.ends_with(".mp4") {
-            format!("{}.ts", out_filename.trim_end_matches(".m3u8"))
-        } else {
-            out_filename
-        };
-
-        // 5. Get download destination from settings
-        let settings = self.get_settings().await;
-        let destination = settings.default_download_path.clone();
-
-        // Ensure directory exists
-        tokio::fs::create_dir_all(&destination).await?;
-
-        // 6. Reuse existing download record, or create a new one
-        let initial_status = if auto_start { DownloadStatus::Downloading } else { DownloadStatus::Queued };
-
-        let (download, unique_filename) = if let Some(existing_id) = reuse_id {
-            // Resume/retry: reuse the existing download record
-            match self.download_manager.db().load_download(existing_id).await {
-                Ok(Some(mut dl)) => {
-                    // If the existing filename is a bad manifest-derived name,
-                    // upgrade it to the newly computed good filename.
-                    let fname_lower = dl.filename.to_lowercase();
-                    let fname_stem = fname_lower
-                        .trim_end_matches(".ts")
-                        .trim_end_matches(".mp4");
-                    if fname_stem == "master" || fname_stem == "index"
-                        || fname_stem == "playlist" || fname_stem == "video"
-                    {
-                        info!("[HLS] Upgrading bad filename '{}' → '{}'", dl.filename, out_filename);
-                        dl.filename = out_filename.clone();
-                    }
-                    let fname = dl.filename.clone();
-                    dl.status = initial_status;
-                    dl.error = None;
-                    dl.downloaded = 0;
-                    self.download_manager.db().upsert_download(&dl).await?;
-                    self.emit(CoreEvent::DownloadStatusChanged {
-                        id: dl.id,
-                        status: initial_status,
-                        error: None,
-                    });
-                    (dl, fname)
-                }
-                _ => {
-                    let unique_filename =
-                        Self::get_unique_filename(&destination, &out_filename, self.download_manager.db(), None)
-                            .await;
-                    let mut download = Download::new(master_url.to_string(), destination.clone(), Uuid::nil());
-                    download.filename = unique_filename.clone();
-                    download.status = initial_status;
-                    download.cookies = cookies.clone();
-                    download.size = None;
-                    download.downloaded = 0;
-                    self.download_manager.db().upsert_download(&download).await?;
-                    self.emit(CoreEvent::DownloadAdded { download: download.clone() });
-                    self.emit(CoreEvent::DownloadStatusChanged {
-                        id: download.id,
-                        status: initial_status,
-                        error: None,
-                    });
-                    (download, unique_filename.clone())
-                }
-            }
-        } else {
-            // Fresh download — create new record
-            let unique_filename =
-                Self::get_unique_filename(&destination, &out_filename, self.download_manager.db(), None)
-                    .await;
-            let mut download = Download::new(master_url.to_string(), destination.clone(), Uuid::nil());
-            download.filename = unique_filename.clone();
-            download.status = initial_status;
-            download.cookies = cookies.clone();
-            download.size = None;
-            download.downloaded = 0;
-            self.download_manager.db().upsert_download(&download).await?;
-            self.emit(CoreEvent::DownloadAdded { download: download.clone() });
-            self.emit(CoreEvent::DownloadStatusChanged {
-                id: download.id,
-                status: initial_status,
-                error: None,
-            });
-            (download, unique_filename.clone())
-        };
-
-        // If user chose "Download Later", record is saved. Don't start segment work.
-        if !auto_start {
-            return Ok(download);
-        }
-
-        let download_id = download.id;
-        let out_path = destination.join(&unique_filename);
-
-        // 7. Create a cancel token and register the task handle
-        let cancel_token = Arc::new(AtomicBool::new(false));
-
-        // 8. Spawn the management task and register its abort handle
-        let core = self.clone();
-        let cookies_clone = cookies.clone();
-        let referrer_clone = referrer.clone();
-        let cancel_for_task = cancel_token.clone();
-
-        let join_handle = tokio::spawn(async move {
-            let _transfer = transfer.clone();
-            let result = Self::download_hls_segments(
-                &core,
-                download_id,
-                &http_client,
-                &segment_urls,
-                &out_path,
-                cookies_clone.as_deref(),
-                referrer_clone.as_deref(),
-                &cancel_for_task,
-                transfer,
-            )
-            .await;
-
-            // Segment cancellation ends here. Admission remains held through remuxing
-            // and final persistence even after the cancellable segment task is removed.
-            core.hls_tasks.write().await.remove(&download_id);
-
-            match result {
-                Ok(total_bytes) => {
-                    info!(
-                        "HLS download complete: {} ({} bytes, {} segments)",
-                        out_path.display(),
-                        total_bytes,
-                        segment_urls.len()
-                    );
-
-                    // Try to remux .ts → .mp4 using ffmpeg (lossless, fast)
-                    let final_path = Self::try_remux_to_mp4(&out_path).await
-                        .unwrap_or_else(|| out_path.clone());
-                    let final_filename = final_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&unique_filename)
-                        .to_string();
-
-                    // Update download record as completed
-                    if let Ok(Some(mut dl)) =
-                        core.download_manager.db().load_download(download_id).await
-                    {
-                        dl.filename = final_filename;
-                        dl.size = Some(total_bytes);
-                        dl.downloaded = total_bytes;
-                        dl.status = DownloadStatus::Completed;
-                        dl.completed_at = Some(chrono::Utc::now());
-                        let _ = core.download_manager.db().upsert_download(&dl).await;
-                    }
-
-                    core.emit(CoreEvent::DownloadProgress {
-                        id: download_id,
-                        downloaded: total_bytes,
-                        total: Some(total_bytes),
-                        speed: 0,
-                        eta: Some(0),
-                    });
-                    core.emit(CoreEvent::DownloadStatusChanged {
-                        id: download_id,
-                        status: DownloadStatus::Completed,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    // Don't mark as failed if it was a user cancellation
-                    if msg.contains("cancelled") || msg.contains("paused") {
-                        info!("HLS download stopped by user: {}", msg);
-                    } else {
-                        tracing::error!("HLS download failed: {}", msg);
-                        let _ = core
-                            .download_manager
-                            .db()
-                            .update_download_status(
-                                download_id,
-                                DownloadStatus::Failed,
-                                Some(msg.clone()),
-                            )
-                            .await;
-                        core.emit(CoreEvent::DownloadStatusChanged {
-                            id: download_id,
-                            status: DownloadStatus::Failed,
-                            error: Some(msg),
-                        });
-                    }
-                }
-            }
-        });
-
-        // Store the task handle with its abort handle for pause/cancel
-        self.hls_tasks.write().await.insert(download_id, HlsTaskHandle {
-            cancel: cancel_token,
-            abort_handle: join_handle.abort_handle(),
-        });
-
-        Ok(download)
-    }
-
-    /// Internal: download HLS segments concurrently and merge into a single file.
-    ///
-    /// Architecture (2026 best practice):
-    /// - Uses `Semaphore` to limit concurrency to MAX_CONCURRENT
-    /// - Segments are fed one at a time into `tokio::spawn` only when a
-    ///   permit is available. The cancel token is checked BEFORE each spawn.
-    /// - When pause/cancel calls `abort_handle.abort()`, all in-flight HTTP
-    ///   requests are instantly dropped (including bytes().await).
-    /// - Already-downloaded segments in temp_dir are kept for resume.
-    async fn download_hls_segments(
-        core: &DlmanCore,
-        download_id: Uuid,
-        client: &reqwest::Client,
-        segment_urls: &[String],
-        out_path: &std::path::Path,
-        cookies: Option<&str>,
-        referrer: Option<&str>,
-        cancel_token: &AtomicBool,
-        transfer: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
-    ) -> Result<u64, DlmanError> {
-        use std::sync::atomic::AtomicU64;
-        use std::time::Instant;
-        use tokio::io::AsyncWriteExt;
-        use tokio::sync::Semaphore;
-
-        const MAX_CONCURRENT: usize = 8;
-        const MAX_RETRIES: usize = 3;
-
-        let total_segments = segment_urls.len();
-        let start = Instant::now();
-
-        info!(
-            "[HLS] Starting segment download: {} segments, {} parallel, to {}",
-            total_segments, MAX_CONCURRENT, out_path.display()
-        );
-
-        // Create temp directory for individual segment files
-        let temp_dir = out_path.parent().unwrap_or(std::path::Path::new("."))
-            .join(format!(".dlman_hls_{}", download_id));
-        tokio::fs::create_dir_all(&temp_dir).await?;
-
-        // Shared progress counters
-        let downloaded_bytes = Arc::new(AtomicU64::new(0));
-        let completed_segments = Arc::new(AtomicU64::new(0));
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
-        let failed = Arc::new(AtomicBool::new(false));
-
-        // Use JoinSet so abort_all() kills every in-flight task instantly
-        let mut join_set = tokio::task::JoinSet::new();
-
-        // Feed segments into the JoinSet. The semaphore limits how many run at once.
-        // We acquire the permit HERE (on the feeder) so that we block before spawning
-        // more tasks than MAX_CONCURRENT, and we check cancel between each spawn.
-        for (i, seg_url) in segment_urls.iter().enumerate() {
-            // Check cancel BEFORE acquiring permit / spawning
-            if cancel_token.load(Ordering::Acquire) {
-                info!("[HLS] Cancel detected before segment {}, aborting remaining", i + 1);
-                join_set.abort_all();
-                return Err(DlmanError::InvalidOperation("Download cancelled/paused by user".into()));
-            }
-
-            // Skip segments already downloaded in a previous attempt
-            let seg_path = temp_dir.join(format!("seg_{:06}.ts", i));
-            if seg_path.exists() {
-                // Count the existing file towards progress
-                if let Ok(meta) = tokio::fs::metadata(&seg_path).await {
-                    let len = meta.len();
-                    downloaded_bytes.fetch_add(len, Ordering::Relaxed);
-                    completed_segments.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-
-            // If another segment permanently failed, stop spawning
-            if failed.load(Ordering::Acquire) {
-                break;
-            }
-
-            // Acquire permit — blocks until a slot opens up
-            let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
-                DlmanError::InvalidOperation("Semaphore closed".into())
-            })?;
-
-            let client = client.clone();
-            let seg_url = seg_url.clone();
-            let seg_path_clone = seg_path.clone();
-            let bytes_counter = downloaded_bytes.clone();
-            let seg_counter = completed_segments.clone();
-            let core_clone = core.clone();
-            let cookies_owned = cookies.map(|s| s.to_string());
-            let referrer_owned = referrer.map(|s| s.to_string());
-            let failed_flag = failed.clone();
-            let transfer = transfer.clone();
-
-            join_set.spawn(async move {
-                // A dropped JoinSet requests cancellation; the last child owns admission
-                // until Tokio actually destroys it, even if its parent was aborted first.
-                let _transfer = transfer;
-                let _permit = permit; // held until this task finishes
-
-                let mut last_err = None;
-                for attempt in 0..MAX_RETRIES {
-                    let mut req = client.get(&seg_url);
-                    if let Some(ref c) = cookies_owned {
-                        req = req.header("Cookie", c.as_str());
-                    }
-                    if let Some(ref r) = referrer_owned {
-                        req = req.header("Referer", r.as_str());
-                    }
-
-                    match req.send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            match resp.bytes().await {
-                                Ok(bytes) => {
-                                    let len = bytes.len() as u64;
-                                    if let Err(e) = tokio::fs::write(&seg_path_clone, &bytes).await {
-                                        last_err = Some(format!("write error: {}", e));
-                                        continue;
-                                    }
-
-                                    // Update progress
-                                    let prev = bytes_counter.fetch_add(len, Ordering::Relaxed);
-                                    let done = seg_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let total_dl = prev + len;
-                                    let elapsed = start.elapsed().as_secs_f64().max(0.01);
-                                    let speed = (total_dl as f64 / elapsed) as u64;
-                                    let avg_size = total_dl / done;
-                                    let est_total = avg_size * total_segments as u64;
-                                    let remaining = est_total.saturating_sub(total_dl);
-                                    let eta = if speed > 0 { Some(remaining / speed) } else { None };
-
-                                    core_clone.emit(CoreEvent::DownloadProgress {
-                                        id: download_id,
-                                        downloaded: total_dl,
-                                        total: Some(est_total),
-                                        speed,
-                                        eta,
-                                    });
-
-                                    if i < 3 || (i + 1) % 50 == 0 || i == total_segments - 1 {
-                                        info!(
-                                            "[HLS] Segment {}/{} done ({} bytes, {:.1} MB/s)",
-                                            i + 1, total_segments, len,
-                                            speed as f64 / 1_048_576.0
-                                        );
-                                    }
-
-                                    return Ok((i, len));
-                                }
-                                Err(e) => { last_err = Some(format!("body error: {}", e)); }
-                            }
-                        }
-                        Ok(resp) => {
-                            let status = resp.status().as_u16();
-                            last_err = Some(format!("HTTP {} for segment {}/{}", status, i + 1, total_segments));
-                        }
-                        Err(e) => { last_err = Some(format!("network error: {}", e)); }
-                    }
-
-                    // Backoff before retry
-                    if attempt < MAX_RETRIES - 1 {
-                        let delay = std::time::Duration::from_millis(500 * (1 << attempt));
-                        tracing::warn!(
-                            "[HLS] Segment {}/{} attempt {} failed, retrying in {:?}",
-                            i + 1, total_segments, attempt + 1, delay
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
-                }
-
-                // Permanent failure for this segment
-                failed_flag.store(true, Ordering::Release);
-                Err(DlmanError::Unknown(
-                    last_err.unwrap_or_else(|| format!("Segment {} failed after {} retries", i + 1, MAX_RETRIES))
-                ))
-            });
-        }
-
-        // Drain all completed tasks
-        let mut first_error: Option<DlmanError> = None;
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    tracing::error!("[HLS] Segment failed: {}", e);
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-                Err(join_err) if join_err.is_cancelled() => {
-                    // Task was aborted by pause/cancel — expected
-                }
-                Err(join_err) => {
-                    tracing::error!("[HLS] Task panicked: {}", join_err);
-                    if first_error.is_none() {
-                        first_error = Some(DlmanError::Unknown(format!("Task panicked: {}", join_err)));
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = first_error {
-            // DON'T clean up temp directory on failure — segments are kept for resume
-            return Err(err);
-        }
-
-        // Verify all segments exist
-        for i in 0..total_segments {
-            let seg_path = temp_dir.join(format!("seg_{:06}.ts", i));
-            if !seg_path.exists() {
-                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                return Err(DlmanError::InvalidOperation(format!(
-                    "Missing segment {} after download", i + 1
-                )));
-            }
-        }
-
-        // ========== Merge phase: concatenate temp segments in order ==========
-        info!("[HLS] All {} segments downloaded, merging...", total_segments);
-
-        let mut out_file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(out_path)
-            .await?;
-
-        let mut total_bytes: u64 = 0;
-        for i in 0..total_segments {
-            let seg_path = temp_dir.join(format!("seg_{:06}.ts", i));
-            let data = tokio::fs::read(&seg_path).await.map_err(|e| {
-                DlmanError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("Failed to read segment {}: {}", i, e),
-                ))
-            })?;
-            out_file.write_all(&data).await?;
-            total_bytes += data.len() as u64;
-        }
-        out_file.flush().await?;
-
-        // Clean up temp directory (segments successfully merged)
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-
-        info!(
-            "[HLS] Merge complete: {} bytes, {:.1}s elapsed",
-            total_bytes,
-            start.elapsed().as_secs_f64()
-        );
-
-        Ok(total_bytes)
-    }
-
-    /// Try to remux a .ts file to .mp4 using ffmpeg (lossless copy, fast).
-    /// Returns the .mp4 path on success, or None if ffmpeg is unavailable.
-    async fn try_remux_to_mp4(ts_path: &std::path::Path) -> Option<std::path::PathBuf> {
-        let mp4_path = ts_path.with_extension("mp4");
-        let ts = ts_path.to_path_buf();
-        let mp4 = mp4_path.clone();
-
-        let result = tokio::process::Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(&ts)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&mp4)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-
-        match result {
-            Ok(status) if status.success() => {
-                info!("Remuxed to MP4: {}", mp4.display());
-                // Delete the .ts source file
-                let _ = tokio::fs::remove_file(&ts).await;
-                Some(mp4_path)
-            }
-            Ok(status) => {
-                tracing::warn!("ffmpeg remux failed with exit code {:?}, keeping .ts", status.code());
-                None
-            }
-            Err(e) => {
-                // ffmpeg not found or failed to execute — that's fine, keep .ts
-                tracing::debug!("ffmpeg not available ({}), keeping .ts file", e);
-                None
-            }
-        }
-    }
-
     // ========================================================================
     // Export/Import
     // ========================================================================
     
-    /// Export all data
-    pub async fn export_data(&self) -> Result<String, DlmanError> {
-        let downloads = self.get_all_downloads().await?;
+    /// Export all data. Browser cookies and the proxy login are left out unless
+    /// `include_secrets` is set, because exports get shared and synchronized.
+    pub async fn export_data(&self, include_secrets: bool) -> Result<String, DlmanError> {
+        let mut downloads = self.get_all_downloads().await?;
         let queues = self.get_queues().await;
-        let settings = self.get_settings().await;
+        let mut settings = self.get_settings().await;
+        if !include_secrets {
+            downloads = downloads.into_iter().map(Download::without_secrets).collect();
+            settings = settings.without_secrets();
+        }
         
         let data = serde_json::json!({
             "version": 2,
@@ -1689,7 +1137,13 @@ impl DlmanCore {
         // Import downloads
         if let Some(downloads) = data.get("downloads").and_then(|d| d.as_array()) {
             for download_value in downloads {
-                if let Ok(download) = serde_json::from_value::<Download>(download_value.clone()) {
+                if let Ok(mut download) = serde_json::from_value::<Download>(download_value.clone()) {
+                    // An export without secrets does not remove the ones in use here.
+                    if download.cookies.is_none() {
+                        if let Ok(existing) = self.get_download(download.id).await {
+                            if existing.url == download.url { download.cookies = existing.cookies; }
+                        }
+                    }
                     self.download_manager.db().upsert_download(&download).await?;
                 }
             }
@@ -1706,13 +1160,25 @@ impl DlmanCore {
         
         // Import settings
         if let Some(settings_value) = data.get("settings") {
-            if let Ok(settings) = serde_json::from_value::<Settings>(settings_value.clone()) {
+            if let Ok(mut settings) = serde_json::from_value::<Settings>(settings_value.clone()) {
+                if settings.proxy.password.is_none() {
+                    settings.proxy.restore_secrets(&self.get_settings().await.proxy);
+                }
                 self.update_settings(settings).await?;
             }
         }
         
         Ok(())
     }
+}
+
+/// Whether the media tools transfer this download, not the segmented engine.
+fn is_media(download: &Download) -> bool {
+    download.youtube.is_some()
+        || download.web_media.is_some()
+        || media::youtube::is_youtube_host(&download.url)
+        // Added before video jobs existed; it gets one when it starts.
+        || is_streaming_url(&download.url)
 }
 
 // Re-export for backwards compatibility

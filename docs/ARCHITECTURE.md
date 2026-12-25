@@ -325,7 +325,7 @@ move_downloads(ids: Vec<Uuid>, queue_id: Uuid) -> ()
 // Settings
 get_settings() -> Settings
 update_settings(settings) -> ()
-export_data() -> String
+export_data(include_secrets: bool) -> String
 import_data(data: String) -> ()
 ```
 
