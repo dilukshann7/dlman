@@ -22,7 +22,7 @@ cargo install --path apps/cli
 # Download now, with progress (Ctrl+C pauses; `dlman resume` continues)
 dlman add https://example.com/file.zip --now
 
-# Queue a download for later, saved to a specific path
+# Queue a download for later, saved to a specific folder
 dlman add https://example.com/file.zip -o ~/Downloads/
 
 # List all downloads
@@ -44,7 +44,7 @@ dlman cancel <id>
 ```bash
 # Add a new download
 dlman add <URL> [OPTIONS]
-  -o, --output <PATH>     Save location (default: current directory)
+  -o, --output <FOLDER>   Folder to save in (default: current directory)
   -q, --queue <QUEUE_ID>  Add to specific queue
   -s, --segments <N>      Connections for this download, 1-32 (default from settings)
   -n, --now               Start now and stay until it finishes (Ctrl+C pauses)
@@ -99,10 +99,16 @@ dlman queue create <NAME> [OPTIONS]
 # Delete a queue
 dlman queue delete <QUEUE_ID>
 
-# Start/Stop a queue
+# Run a queue: stays until all of its downloads are done (Ctrl+C pauses them)
 dlman queue start <QUEUE_ID>
+
+# Pause the downloads of a queue
 dlman queue stop <QUEUE_ID>
 ```
+
+Like `add --now`, `queue start` owns its transfers and shows their progress. It
+exits with an error if some of them failed. Queue schedules are followed by the
+desktop app only.
 
 ### URL Probing
 
@@ -125,6 +131,9 @@ dlman export -o backup.json
 
 # Export to stdout
 dlman export
+
+# Include browser cookies and the proxy password (do not share such a file)
+dlman export --include-secrets -o private-backup.json
 
 # Import from JSON file
 dlman import backup.json
@@ -218,7 +227,7 @@ dlman queue create "Night Queue" --max-concurrent 4
 dlman add https://example.com/file1.zip -q <queue-id>
 dlman add https://example.com/file2.zip -q <queue-id>
 
-# Start the queue
+# Run the queue until everything is downloaded
 dlman queue start <queue-id>
 ```
 

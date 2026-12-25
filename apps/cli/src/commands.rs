@@ -21,9 +21,11 @@ pub async fn add_download(
     now: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    let destination = output.unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    });
+    // The saved folder must not depend on where a later command runs.
+    let destination = std::path::absolute(output.unwrap_or_else(|| PathBuf::from(".")))?;
+    if destination.is_file() {
+        return Err(anyhow!("{} is a file. --output takes the folder to save in.", destination.display()));
+    }
 
     let queue_id = match queue {
         Some(id) => Uuid::parse_str(&id)?,
@@ -36,7 +38,7 @@ pub async fn add_download(
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&download)?);
+            println!("{}", serde_json::to_string_pretty(&download.clone().without_secrets())?);
         }
         OutputFormat::Human | OutputFormat::Table => {
             println!(
@@ -128,6 +130,104 @@ pub async fn run_to_completion(
     }
 }
 
+/// Run a queue and stay until its work is done. Ctrl+C pauses its downloads, so
+/// a later `dlman queue start` continues where they stopped.
+async fn run_queue(core: &DlmanCore, id: Uuid, format: OutputFormat) -> Result<()> {
+    use dlman_types::CoreEvent;
+    let show = !matches!(format, OutputFormat::Json);
+    let progress = crate::progress::DownloadProgress::new();
+    let mut events = core.subscribe();
+    let queued: Vec<Uuid> = core
+        .get_all_downloads()
+        .await?
+        .into_iter()
+        .filter(|d| {
+            d.queue_id == id
+                && !matches!(d.status, DownloadStatus::Completed | DownloadStatus::Cancelled | DownloadStatus::Deleted)
+        })
+        .map(|d| d.id)
+        .collect();
+    core.start_queue(id).await?;
+    if show {
+        println!("{} Queue started: {} download(s)", style("✓").green().bold(), queued.len());
+    }
+
+    // The queue itself knows when it is done; events only move the bars.
+    let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
+    let interrupted = loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Ok(event) = event else { continue };
+                if !show { continue }
+                if let CoreEvent::DownloadStatusChanged { id: changed, status: DownloadStatus::Downloading, .. } = &event {
+                    if let Ok(download) = core.get_download(*changed).await {
+                        progress.show_download(&download).await;
+                    }
+                }
+                progress.handle_event(&event).await;
+            }
+            _ = check.tick() => {
+                if !core.is_queue_running(id).await {
+                    break false;
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                core.stop_queue(id).await?;
+                break true;
+            }
+        }
+    };
+    if show {
+        progress.clear().await;
+    }
+
+    let mut completed = 0;
+    let mut failed = Vec::new();
+    for id in &queued {
+        // Deleted in the meantime
+        let Ok(download) = core.get_download(*id).await else { continue };
+        match download.status {
+            DownloadStatus::Completed => completed += 1,
+            DownloadStatus::Failed => failed.push(download),
+            _ => {}
+        }
+    }
+    if matches!(format, OutputFormat::Json) {
+        let summary = serde_json::json!({
+            "queue_id": id, "total": queued.len(), "completed": completed,
+            "failed": failed.len(), "paused": interrupted,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        for download in &failed {
+            println!(
+                "{} {}: {}",
+                style("✗").red(),
+                download.filename,
+                download.error.as_deref().unwrap_or("no details")
+            );
+        }
+        if interrupted {
+            println!("{} Paused. Continue with: dlman queue start {id}", style("⏸").yellow());
+        } else {
+            println!("{} {completed} of {} download(s) complete", style("✓").green().bold(), queued.len());
+        }
+    }
+    if !interrupted && !failed.is_empty() {
+        anyhow::bail!("{} download(s) failed", failed.len());
+    }
+    Ok(())
+}
+
+/// `text` cut to `max` characters, with an ellipsis if something is missing.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(max.saturating_sub(3)).collect();
+    format!("{start}...")
+}
+
 pub async fn list_downloads(
     core: &DlmanCore,
     status_filter: Option<String>,
@@ -160,6 +260,7 @@ pub async fn list_downloads(
 
     match format {
         OutputFormat::Json => {
+            let filtered: Vec<_> = filtered.into_iter().map(Download::without_secrets).collect();
             println!("{}", serde_json::to_string_pretty(&filtered)?);
         }
         OutputFormat::Table => {
@@ -178,11 +279,7 @@ pub async fn list_downloads(
                 .iter()
                 .map(|d| DownloadRow {
                     id: d.id.to_string()[..8].to_string(),
-                    filename: if d.filename.len() > 30 {
-                        format!("{}...", &d.filename[..27])
-                    } else {
-                        d.filename.clone()
-                    },
+                    filename: shorten(&d.filename, 30),
                     size: d
                         .size
                         .map(|s| human_bytes::human_bytes(s as f64))
@@ -257,7 +354,7 @@ pub async fn show_info(core: &DlmanCore, id: &str, format: OutputFormat) -> Resu
 
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&download)?);
+            println!("{}", serde_json::to_string_pretty(&download.without_secrets())?);
         }
         _ => {
             print_download_summary(&download, true);
@@ -343,7 +440,9 @@ pub async fn queue_action(
                         println!(
                             "{} {} ({})",
                             style("•").color256(
-                                u8::from_str_radix(&queue.color[1..3], 16).unwrap_or(255)
+                                queue.color.get(1..3)
+                                    .and_then(|red| u8::from_str_radix(red, 16).ok())
+                                    .unwrap_or(255)
                             ),
                             style(&queue.name).bold(),
                             queue.id
@@ -383,8 +482,7 @@ pub async fn queue_action(
 
         QueueAction::Start { id } => {
             let uuid = Uuid::parse_str(&id)?;
-            core.start_queue(uuid).await?;
-            println!("{} Queue started", style("✓").green().bold());
+            run_queue(core, uuid, format).await?;
         }
 
         QueueAction::Stop { id } => {
@@ -421,11 +519,7 @@ pub async fn probe_urls(core: &DlmanCore, urls: Vec<String>, format: OutputForma
             let rows: Vec<LinkRow> = results
                 .iter()
                 .map(|info| LinkRow {
-                    filename: if info.filename.len() > 40 {
-                        format!("{}...", &info.filename[..37])
-                    } else {
-                        info.filename.clone()
-                    },
+                    filename: shorten(&info.filename, 40),
                     size: info
                         .size
                         .map(|s| human_bytes::human_bytes(s as f64))
@@ -491,9 +585,10 @@ pub async fn import_data(
 pub async fn export_data(
     core: &DlmanCore,
     output: Option<PathBuf>,
+    include_secrets: bool,
     _format: OutputFormat,
 ) -> Result<()> {
-    let data = core.export_data().await?;
+    let data = core.export_data(include_secrets).await?;
 
     match output {
         Some(path) => {
@@ -527,7 +622,7 @@ pub async fn config_action(
 
             match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&settings)?);
+                    println!("{}", serde_json::to_string_pretty(&settings.without_secrets())?);
                 }
                 _ => {
                     println!("DLMan Configuration:");

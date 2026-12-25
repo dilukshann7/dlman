@@ -29,7 +29,7 @@ impl DownloadProgress {
 
         pb.set_style(
             ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta}) {wide_msg}")
                 .unwrap()
                 .progress_chars("█▓▒░  "),
         );
@@ -39,6 +39,13 @@ impl DownloadProgress {
 
         self.bars.write().await.insert(download.id, pb.clone());
         pb
+    }
+
+    /// Show a download that started, unless it has a bar already
+    pub async fn show_download(&self, download: &Download) {
+        if !self.bars.read().await.contains_key(&download.id) {
+            self.add_download(download).await;
+        }
     }
 
     /// Update a progress bar from an event

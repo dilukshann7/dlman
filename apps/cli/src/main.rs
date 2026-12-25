@@ -64,8 +64,8 @@ enum Commands {
         /// URL to download
         url: String,
 
-        /// Output file path
-        #[arg(short, long)]
+        /// Folder to save the file in (default: the current folder)
+        #[arg(short, long, value_name = "FOLDER")]
         output: Option<PathBuf>,
 
         /// Queue ID to add to
@@ -153,6 +153,10 @@ enum Commands {
         /// Output path
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Include browser cookies and the proxy password. Do not share such a file
+        #[arg(long)]
+        include_secrets: bool,
     },
 
     /// Show/update settings
@@ -178,8 +182,8 @@ enum QueueAction {
         /// Queue name
         name: String,
 
-        /// Color (hex)
-        #[arg(long)]
+        /// Color (hex, such as "#3b82f6")
+        #[arg(long, value_parser = parse_color)]
         color: Option<String>,
 
         /// Max concurrent downloads
@@ -197,7 +201,7 @@ enum QueueAction {
         id: String,
     },
 
-    /// Start a queue
+    /// Run a queue and stay until it is done (Ctrl+C pauses)
     Start {
         /// Queue ID
         id: String,
@@ -232,6 +236,16 @@ enum ConfigAction {
 
     /// Reset to defaults
     Reset,
+}
+
+/// Accept `#3b82f6`, or the same without the `#` that some shells need quoted.
+fn parse_color(value: &str) -> Result<String, String> {
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        Ok(format!("#{digits}"))
+    } else {
+        Err("expected six hexadecimal digits, such as #3b82f6".into())
+    }
 }
 
 fn main() -> Result<()> {
@@ -290,7 +304,9 @@ async fn run_managed(
 
         Commands::Import { file } => commands::import_data(&core, file, format).await?,
 
-        Commands::Export { output } => commands::export_data(&core, output, format).await?,
+        Commands::Export { output, include_secrets } => {
+            commands::export_data(&core, output, include_secrets, format).await?
+        }
 
         Commands::Config { action } => commands::config_action(&core, action, format).await?,
 
